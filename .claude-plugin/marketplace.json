@@ -1,6 +1,8 @@
 {
   "name": "super-plugins",
-  "owner": { "name": "shoxtears" },
+  "owner": {
+    "name": "shoxtears"
+  },
   "description": "Shared Claude Code mods by shoxtears and friends",
   "plugins": [
     {
@@ -11,7 +13,7 @@
     {
       "name": "aurora-pulse",
       "source": "./plugins/aurora-pulse",
-      "description": "Usage row above the prompt: 5h/7d limits with forecast, context, cache, cost, and what Claude is doing right now"
+      "description": "Usage row above the prompt: 5h/7d limits with forecast, context, cache, cost, live \"what Claude is doing\", and smart compaction advice with a one-press focused /compact"
     }
   ]
 }

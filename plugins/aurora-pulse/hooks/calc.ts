@@ -20,10 +20,16 @@ export function label(kind: string): string {
   return kind
 }
 
+/** Reset times a few minutes apart name the same window (the engine's clock can drift a little). */
+export function sameReset(a: number | undefined, b: number | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return Math.abs(a - b) <= 5 * MIN
+}
+
 /** Adds a reading to a window's history: skipped when nothing moved for under 10 minutes; older than 8 days dropped. */
 export function addSample(list: Sample[], s: Sample, cap = 1500): Sample[] {
   const last = list[list.length - 1]
-  if (last && last.r === s.r && Math.abs(last.p - s.p) < 0.05 && s.t - last.t < 10 * MIN) return list
+  if (last && sameReset(last.r, s.r) && Math.abs(last.p - s.p) < 0.05 && s.t - last.t < 10 * MIN) return list
   const out = [...list, s].filter(x => s.t - x.t < 8 * DAY)
   return out.length > cap ? out.slice(out.length - cap) : out
 }
@@ -47,6 +53,12 @@ export type Forecast = {
   atReset?: number
   /** How it was worked out: your learned hourly profile, or the recent trend. */
   method?: 'profile' | 'trend'
+  /** % per hour while you are working. */
+  activeRate?: number
+  /** Share of the time you work, 0-1. */
+  duty?: number
+  /** ms until 100% if you keep working without a break. */
+  nonstopIn?: number
 }
 
 /**
@@ -108,7 +120,7 @@ export function learn(kind: string, prof: Profile | undefined, history: Sample[]
     const a = at(history, h)
     const b = at(history, h + HOUR)
     if (!a || !b) continue
-    const inc = a.r === b.r ? Math.max(0, b.p - a.p) : b.p
+    const inc = sameReset(a.r, b.r) ? Math.max(0, b.p - a.p) : b.p
     const k = bucketOf(kind, h)
     p.rate[k] = p.seen[k] === 0 ? inc : p.rate[k] + alpha * (inc - p.rate[k])
     p.seen[k]++
@@ -135,9 +147,62 @@ function expected(kind: string, prof: Profile, from: number, to: number): number
 }
 
 /**
+ * How a window burns while you work, from its readings: the % per active hour (recent
+ * stretches weigh more, `tau` is the half-life-ish decay) and the share of time you work.
+ *
+ * Readings come only when the percent moves, so a pair of readings up to `GAP` apart with a
+ * rise between them counts as working time; a longer gap counts `GAP` of it (the rise
+ * happened somewhere in there). Pairs across a reset are skipped.
+ */
+export type Activity = {
+  /** % per hour while working; undefined until there is enough to tell. */
+  rate?: number
+  /** Share of the looked-back time spent working, 0-1, pulled toward a prior while thin. */
+  duty: number
+  /** Working time found, ms. */
+  activeMs: number
+  /** When the last rise was seen. */
+  lastActiveAt?: number
+}
+
+const GAP = 30 * MIN
+
+export function activity(list: Sample[], from: number, now: number, tau: number, prior: { duty: number; weightMs: number }): Activity {
+  let wd = 0
+  let wt = 0
+  let active = 0
+  let lastActiveAt: number | undefined
+  let first: number | undefined
+  for (let i = 1; i < list.length; i++) {
+    const a = list[i - 1]
+    const b = list[i]
+    if (b.t <= from || b.t > now) continue
+    first ??= Math.max(a.t, from)
+    if (!sameReset(a.r, b.r)) continue
+    const d = b.p - a.p
+    if (d <= 0) continue
+    const dt = Math.max(MIN, Math.min(b.t - Math.max(a.t, from), GAP))
+    const w = Math.exp(-(now - b.t) / tau)
+    wd += w * d
+    wt += w * dt
+    active += dt
+    lastActiveAt = b.t
+  }
+  const span = first !== undefined ? Math.max(0, now - first) : 0
+  const duty = Math.min(1, (active + prior.duty * prior.weightMs) / (span + prior.weightMs))
+  return { rate: active >= 5 * MIN && wt > 0 ? (wd / wt) * HOUR : undefined, duty, activeMs: active, lastActiveAt }
+}
+
+/** Working now, or within the last quarter hour: the next half hour likely burns at full rate. */
+const HOT_FOR = 30 * MIN
+const isHot = (a: Activity, now: number) => a.lastActiveAt !== undefined && now - a.lastActiveAt < 15 * MIN
+
+/**
  * Where the window ends up. With a learned profile: your usual hour-by-hour burn for the
- * hours left, scaled by how this window runs against it so far, the next hour leaning on
- * the last 45 minutes. Without one: the recent rate blended with the window's average.
+ * hours left, scaled by how this window runs against it so far, the next half hour at your
+ * current working rate when you are working. Without one: your working rate times the share
+ * of time you usually work (nights and breaks burn nothing), the next half hour at full rate
+ * when you are working. `nonstopIn` is how long until 100% if you keep working without a break.
  */
 export function forecast(w: Window, history: Sample[], now: number, prof?: Profile): Forecast {
   const len = windowLength(w.kind)
@@ -151,14 +216,50 @@ export function forecast(w: Window, history: Sample[], now: number, prof?: Profi
   const elapsed = Math.max(0, now - start)
   out.elapsedPct = Math.min(100, (elapsed / len) * 100)
   if (out.elapsedPct >= 1) out.pace = pct / out.elapsedPct
-
-  const mine = history.filter(s => s.r === reset && s.t <= now).sort((a, b) => a.t - b.t)
-  const recentOver = (span: number): number | undefined => {
-    const from = at(mine, now - span) ?? mine.find(s => s.t >= now - span)
-    if (!from || now - from.t < span / 4) return undefined
-    return ((pct - from.p) / (now - from.t)) * HOUR
+  if (pct >= 100) {
+    out.emptyIn = 0
+    out.isShort = resetIn > 0
+    out.atReset = 100
+    return out
   }
-  const avg = elapsed >= 10 * MIN ? (pct / elapsed) * HOUR : undefined
+
+  const sorted = [...history].filter(s => s.t <= now).sort((a, b) => a.t - b.t)
+  // The live reading closes the list, so a rise since the last stored sample counts.
+  const tail = sorted[sorted.length - 1]
+  if (!tail || tail.p !== pct || !sameReset(tail.r, reset)) sorted.push({ t: now, p: pct, r: reset })
+  const is5h = w.kind === 'five_hour'
+  const act = activity(
+    sorted,
+    now - (is5h ? 12 * HOUR : 7 * DAY),
+    now,
+    is5h ? 2 * HOUR : 2 * DAY,
+    is5h ? { duty: 0.5, weightMs: 2 * HOUR } : { duty: 0.25, weightMs: DAY },
+  )
+  const avg = elapsed >= 15 * MIN ? (pct / elapsed) * HOUR : undefined
+  const rate = act.rate ?? (avg !== undefined && act.duty > 0 ? avg / act.duty : undefined)
+  if (rate !== undefined && rate > 0) {
+    out.activeRate = rate
+    out.duty = act.duty
+    out.nonstopIn = ((100 - pct) / rate) * HOUR
+  }
+  const hot = isHot(act, now) && rate !== undefined ? Math.min(resetIn, HOT_FOR) : 0
+
+  /** Walks the time left hour by hour, `perHour(t, t2)` giving the % each stretch adds. */
+  const walk = (perHour: (t: number, next: number) => number) => {
+    let used = pct
+    for (let t = now; t < reset!; ) {
+      const next = Math.min(reset!, t + HOUR)
+      const add = perHour(t, next)
+      if (out.emptyIn === undefined && add > 0 && used + add >= 100) out.emptyIn = t - now + ((100 - used) / add) * (next - t)
+      used += add
+      t = next
+    }
+    out.ratePerHour = resetIn > 0 ? ((used - pct) / resetIn) * HOUR : 0
+    out.atReset = Math.min(100, used)
+    out.isShort = out.emptyIn !== undefined && out.emptyIn < resetIn
+  }
+  /** The share of [t, next) that falls in the hot stretch right after now. */
+  const hotShare = (t: number, next: number) => Math.max(0, Math.min(next, now + hot) - t) / (next - t)
 
   if (isMature(w.kind, prof)) {
     out.method = 'profile'
@@ -166,35 +267,20 @@ export function forecast(w: Window, history: Sample[], now: number, prof?: Profi
     const conf = Math.min(1, elapsed / (len * 0.3))
     const raw = soFar >= 1 ? pct / soFar : 1
     const scale = Math.max(0.3, Math.min(3, 1 + conf * (raw - 1)))
-    const momentum = recentOver(45 * MIN)
-    let used = pct
-    for (let t = now; t < reset!; ) {
-      const next = Math.min(reset!, t + HOUR)
+    walk((t, next) => {
       const usual = expected(w.kind, prof!, t, next) * scale
-      const add = t === now && momentum !== undefined ? 0.5 * usual + 0.5 * momentum * ((next - t) / HOUR) : usual
-      if (out.emptyIn === undefined && used + add >= 100 && add > 0) out.emptyIn = t - now + ((100 - used) / add) * (next - t)
-      used += add
-      t = next
-    }
-    out.ratePerHour = resetIn > 0 ? ((used - pct) / resetIn) * HOUR : 0
-    out.atReset = Math.min(100, used)
-    out.isShort = out.emptyIn !== undefined && out.emptyIn < resetIn
+      const h = hotShare(t, next)
+      return h > 0 ? h * rate! * ((next - t) / HOUR) + (1 - h) * usual : usual
+    })
     return out
   }
 
-  out.method = 'trend'
-  const recent = recentOver(len === 5 * HOUR ? HOUR : 12 * HOUR)
-  const rate = recent !== undefined && avg !== undefined ? 0.5 * recent + 0.5 * avg : (recent ?? avg)
   if (rate === undefined) return out
-  out.ratePerHour = rate
-  const perMs = rate / HOUR
-  if (perMs > 0) {
-    out.emptyIn = Math.max(0, (100 - pct) / perMs)
-    out.isShort = out.emptyIn < resetIn
-    out.atReset = Math.min(100, pct + perMs * resetIn)
-  } else {
-    out.atReset = pct
-  }
+  out.method = 'trend'
+  walk((t, next) => {
+    const h = hotShare(t, next)
+    return rate * (h + (1 - h) * act.duty) * ((next - t) / HOUR)
+  })
   return out
 }
 
@@ -248,6 +334,49 @@ export function hitRate(read: number, write: number, input: number): number | un
   return all > 0 ? (read / all) * 100 : undefined
 }
 
+export type CompactLevel = 'none' | 'tip' | 'now' | 'urgent'
+
+export type CompactAdvice = {
+  level: CompactLevel
+  /** One short reason, shown beside the compact button. */
+  why: string
+  /** Tokens each later turn would no longer re-send. */
+  saveTok?: number
+}
+
+/** About what a summary keeps: an eighth of the context, at least 12k. */
+export const afterCompact = (tokens: number) => Math.max(12_000, Math.round(tokens * 0.12))
+
+/**
+ * When compacting pays. Every turn re-sends the whole context; a warm cache makes that cheap,
+ * a cold one does not, and a compaction throws the cache away either way. So the best moment
+ * is when the cache is already cold, or close to it; the worst is mid-task with a hot cache
+ * and a small context.
+ */
+export function compactAdvice(x: {
+  ctxPct?: number
+  ctxTokens?: number
+  cache: CacheState
+  /** A rate-limit window is forecast to run out before its reset. */
+  isShort?: boolean
+  /** Turns since the last compaction (or since the session began). */
+  turnsSince?: number
+}): CompactAdvice {
+  const none: CompactAdvice = { level: 'none', why: '' }
+  const p = x.ctxPct
+  const n = x.ctxTokens
+  if (p === undefined || n === undefined || n < 30_000) return none
+  const saveTok = Math.max(0, n - afterCompact(n))
+  if (saveTok < 15_000) return none
+  const ctx = `ctx ${tok(n)}`
+  if (p >= 85) return { level: 'urgent', why: `${ctx}: auto-compact is close — compact now, on your terms`, saveTok }
+  if (x.cache.state === 'cold' && p >= 30) return { level: 'now', why: `${ctx}, cache cold: the next turn re-sends it all anyway — best moment`, saveTok }
+  if (x.isShort && p >= 30) return { level: 'now', why: `${ctx} while a limit runs dry: a smaller context stretches it`, saveTok }
+  if (x.cache.state === 'cooling' && p >= 45) return { level: 'tip', why: `${ctx}, cache cold in ${dur(x.cache.left)}: compact then, at a task boundary`, saveTok }
+  if (p >= 65 && (x.turnsSince ?? 99) >= 3) return { level: 'tip', why: `${ctx}: each turn re-reads it — compact at the next task boundary`, saveTok }
+  return none
+}
+
 export function dur(ms: number | undefined): string {
   if (ms === undefined || !Number.isFinite(ms)) return '–'
   const m = Math.round(ms / MIN)
@@ -298,7 +427,7 @@ export function spark(w: Window, history: Sample[], now: number, width: number):
   const reset = w.resetsAt ? Date.parse(w.resetsAt) : undefined
   if (len === undefined || reset === undefined || width < 2) return ''
   const start = reset - len
-  const mine = history.filter(s => s.r === reset)
+  const mine = history.filter(s => sameReset(s.r, reset))
   const cells: string[] = []
   let j = 0
   let last: number | undefined

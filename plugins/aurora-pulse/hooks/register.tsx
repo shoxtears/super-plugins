@@ -1,13 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, Cache, Live, Mode, Sample, TurnRow, Vibe, Window } from '../types'
+import type { Activity, Cache, Compacted, Live, Sample, TurnRow, Vibe, Window } from '../types'
 import {
   HOUR,
   MIN,
   addSample,
   cacheState,
   clockAt,
+  compactAdvice,
   crossed,
   dur,
   foldPeaks,
@@ -21,26 +22,11 @@ import {
   tok,
   usd,
 } from './calc.ts'
-import { PALETTE, barCells, heat, hex, pie, ramp } from './gauge.ts'
+import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
+import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
+import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
 import { rowSvg } from './rings.ts'
 import type { RowGauge } from './rings.ts'
-import type { Palette, Ring } from './gauge.ts'
-import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
-import type { Forecast, Level, Peak, Profile } from './calc.ts'
-
-const PANE = 'aurora-pulse'
-const MODES: Mode[] = ['full', 'band', 'mini', 'hidden']
-const EMPTY_CACHE: Cache = { lastAt: null, read: 0, write: 0, input: 0, output: 0 }
-
-const mode = atom({ plugin: 'aurora-pulse', key: 'mode' } as const, 'band')
-const now = atom({ plugin: 'aurora-pulse', key: 'now' } as const, 0)
-const live = atom({ plugin: 'aurora-pulse', key: 'live' } as const, null)
-const turns = atom({ plugin: 'aurora-pulse', key: 'turns' } as const, [])
-const cache = atom({ plugin: 'aurora-pulse', key: 'cache' } as const, EMPTY_CACHE)
-const history = atom({ plugin: 'aurora-pulse', key: 'history' } as const, {})
-const vibe = atom({ plugin: 'aurora-pulse', key: 'vibe' } as const, {} as Vibe)
-const activity = atom({ plugin: 'aurora-pulse', key: 'activity' } as const, null as Activity | null)
-
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
 const secs = (ms: number) => {
@@ -82,11 +68,22 @@ function describeCall(tool: string, a: Record<string, unknown>): string {
   }
 }
 
+const EMPTY_CACHE: Cache = { lastAt: null, read: 0, write: 0, input: 0, output: 0 }
+
+const now = atom({ plugin: 'aurora-pulse', key: 'now' } as const, 0)
+const live = atom({ plugin: 'aurora-pulse', key: 'live' } as const, null)
+const turns = atom({ plugin: 'aurora-pulse', key: 'turns' } as const, [])
+const cache = atom({ plugin: 'aurora-pulse', key: 'cache' } as const, EMPTY_CACHE)
+const history = atom({ plugin: 'aurora-pulse', key: 'history' } as const, {})
+const vibe = atom({ plugin: 'aurora-pulse', key: 'vibe' } as const, {} as Vibe)
+const compacted = atom({ plugin: 'aurora-pulse', key: 'compacted' } as const, null as Compacted | null)
+const turnCount = atom({ plugin: 'aurora-pulse', key: 'turnCount' } as const, 0)
+const activity = atom({ plugin: 'aurora-pulse', key: 'activity' } as const, null as Activity | null)
+
 type Alerts = Record<string, { r?: number; step: number; short?: boolean }>
 
 const COLOR: Record<Level, string> = { ok: 'success', warn: 'warning', bad: 'error' }
 const CACHE_COLOR = { hot: 'success', warm: 'success', cooling: 'warning', cold: 'error', none: 'subtle' }
-const CACHE_DOT = { hot: '●', warm: '◕', cooling: '◔', cold: '○', none: '○' }
 
 function resetMs(w: Window): number | undefined {
   const r = w.resetsAt ? Date.parse(w.resetsAt) : NaN
@@ -116,47 +113,8 @@ function verdict(f: Forecast): { text: string; lvl: Level } {
     return { text: 'flat', lvl: 'ok' }
   }
   if (f.isShort) return { text: `runs out in ${dur(f.emptyIn)} — before reset`, lvl: f.emptyIn < HOUR ? 'bad' : 'warn' }
-  return { text: `~${pctText(f.atReset)} at reset`, lvl: level(f.atReset) }
-}
-
-type Gauge = { key: string; name: string; sub: string; ring: Ring }
-
-/** The dials, in order: each rate-limit window, the context, the prompt cache. */
-function buildGauges(l: Live | null, hist: Record<string, Sample[]>, c: Cache, t: number, ttlMs: number): Gauge[] {
-  const out: Gauge[] = []
-  for (const w of l?.windows ?? []) {
-    const f = forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind])
-    const base = PALETTE[w.kind] ?? PALETTE.seven_day
-    const palette: Palette = level(w.percentUsed) === 'bad' ? PALETTE.hot : base
-    out.push({
-      key: w.kind,
-      name: label(w.kind),
-      sub: f.resetIn !== undefined ? `↻ ${dur(f.resetIn)}` : '',
-      ring: { pct: w.percentUsed, palette, mark: f.elapsedPct, center: pctText(w.percentUsed) },
-    })
-  }
-  if (l && l.ctxPercent !== undefined) {
-    out.push({
-      key: 'ctx',
-      name: 'ctx',
-      sub: tok(l.ctxTokens),
-      ring: { pct: l.ctxPercent, palette: level(l.ctxPercent) === 'bad' ? PALETTE.hot : PALETTE.ctx, center: pctText(l.ctxPercent) },
-    })
-  }
-  const cs = cacheState(c.lastAt, ttlMs, t)
-  if (cs.state !== 'none') {
-    out.push({
-      key: 'cache',
-      name: 'cache',
-      sub: c.lastHit !== undefined ? `hit ${pctText(c.lastHit)}` : '',
-      ring: {
-        pct: cs.warmth * 100,
-        palette: cs.state === 'cooling' ? PALETTE.ctx : PALETTE.cache,
-        center: cs.left ? dur(cs.left) : 'cold',
-      },
-    })
-  }
-  return out
+  const nonstop = f.nonstopIn !== undefined && f.resetIn !== undefined && f.nonstopIn < f.resetIn ? `; nonstop work would empty it in ${dur(f.nonstopIn)}` : ''
+  return { text: `~${pctText(f.atReset)} at reset${nonstop}`, lvl: level(f.atReset) }
 }
 
 /** The window that runs out soonest before its reset, if any. */
@@ -186,6 +144,9 @@ const rt = {
   fx: [] as { key: string; draw: (frame: number) => { columns: number; rows: number; cells: string } }[],
   frame: 0,
   peaks: {} as Record<string, Peak[]>,
+  /** The advice last toasted, so each moment is told once. */
+  adviceToldFor: '',
+  isCompacting: false,
 }
 
 /** Learns the new hours into each window's profile and folds finished windows into the peaks. */
@@ -229,33 +190,62 @@ async function record($: EngineInterface, l: Live, at: number) {
   await update($, history, () => stored)
 }
 
-async function refreshStatus($: EngineInterface) {
-  const m = await read($, mode)
-  if (m !== 'mini') return $.ui.status(undefined)
+/** The compaction advice for now, from the readings in state. */
+async function adviceNow($: EngineInterface, t: number): Promise<CompactAdvice> {
   const l = await read($, live)
   const c = await read($, cache)
-  const t = await read($, now)
-  const parts: string[] = []
-  const v = await read($, vibe)
-  const vm = modelInfo(v.model)
-  const ve = effortOf(v.effort)
-  if (vm) parts.push(`${vm.glyph} ${vm.name}${ve ? ` · ${ve}` : ''}`)
-  for (const w of l?.windows ?? []) {
-    const r = resetMs(w)
-    parts.push(`${label(w.kind)} ${pctText(w.percentUsed)}${r !== undefined ? ` ↻${dur(r - t)}` : ''}`)
-  }
-  if (l?.ctxPercent !== undefined) parts.push(`ctx ${l.ctxPercent}%`)
-  const cs = cacheState(c.lastAt, rt.ttlMs, t)
-  if (cs.state !== 'none') parts.push(`cache ${CACHE_DOT[cs.state]} ${cs.left ? dur(cs.left) : 'cold'}`)
-  if (l?.costUsd !== undefined) parts.push(usd(l.costUsd))
-  $.ui.status(parts.join(' · '))
+  const hist = await read($, history)
+  const done = await read($, compacted)
+  const n = await read($, turnCount)
+  const ctxPct = l?.ctxPercent ?? (l?.ctxTokens !== undefined && l.ctxWindow ? (l.ctxTokens / l.ctxWindow) * 100 : undefined)
+  return compactAdvice({
+    ctxPct,
+    ctxTokens: l?.ctxTokens,
+    cache: cacheState(c.lastAt, rt.ttlMs, t),
+    isShort: shortest(l, hist, t) !== undefined,
+    turnsSince: n - (done?.turnsAt ?? 0),
+  })
 }
 
-async function setMode($: EngineInterface, m: Mode, isAsked: boolean) {
-  await update($, mode, () => m)
-  await $.store.set('mode', m)
-  if (isAsked) await $.ui.close({ id: PANE })
-  await refreshStatus($)
+/**
+ * What the summary should keep: the work in flight, named from your own last requests, so a
+ * compaction mid-task does not lose the thread.
+ */
+async function focusFor($: EngineInterface, extra: string): Promise<string> {
+  const msgs = await $.session.messages().catch(() => [])
+  const asks = msgs
+    .filter(m => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '' && !m.text.trimStart().startsWith('<'))
+    .slice(-3)
+    .map(m => `«${m.text.trim().replace(/\s+/g, ' ').slice(0, 240)}»`)
+  return [
+    'Keep what is needed to carry on: the current goal, decisions made and why, open TODOs, exact file paths, commands, and errors still unresolved. Drop finished exploration and long tool output.',
+    extra ? `Focus on: ${extra}.` : '',
+    asks.length > 0 ? `The latest requests, newest last: ${asks.join(' ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
+async function runCompact($: EngineInterface, extra = ''): Promise<string> {
+  if (rt.isCompacting) return 'aurora-pulse: already compacting'
+  rt.isCompacting = true
+  try {
+    const r = await $.session.compact({ instructions: await focusFor($, extra) })
+    return r.skip !== undefined ? `aurora-pulse: compaction skipped (${r.skip})` : ''
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err)
+    return `aurora-pulse: could not compact${/turn/i.test(why) ? ' while a turn runs — try once it ends' : `: ${why}`}`
+  } finally {
+    rt.isCompacting = false
+  }
+}
+
+/** Cost per hour: what the last hour of turns cost; a younger session's own average. */
+function costPerHour(l: Live | null, rows: TurnRow[], t: number): number | undefined {
+  if (l?.costUsd === undefined) return undefined
+  const age = t - l.startedAt
+  if (age < HOUR) return age >= 5 * MIN ? (l.costUsd / age) * HOUR : undefined
+  return rows.filter(r => r.at > t - HOUR).reduce((a, r) => a + (r.costUsd ?? 0), 0)
 }
 
 async function statsText($: EngineInterface): Promise<string> {
@@ -286,12 +276,25 @@ async function statsText($: EngineInterface): Promise<string> {
   if (l) lines.push(`context: ${pctText(l.ctxPercent)} (${tok(l.ctxTokens)} / ${tok(l.ctxWindow)})`)
   const cs = cacheState(c.lastAt, rt.ttlMs, t)
   lines.push(`cache: ${cs.state}${cs.left ? `, ${dur(cs.left)} left` : ''}, hit ${pctText(hitRate(c.read, c.write, c.input))}`)
-  if (l?.costUsd !== undefined) lines.push(`cost: ${usd(l.costUsd)} this session`)
+  const perHour = costPerHour(l, await read($, turns), t)
+  if (l?.costUsd !== undefined) lines.push(`cost: ${usd(l.costUsd)} this session${perHour !== undefined ? `, ${usd(perHour)}/h lately` : ''}`)
+  for (const w of l?.windows ?? []) {
+    const f = forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind])
+    if (f.activeRate !== undefined) {
+      lines.push(`${label(w.kind)} burn: ${f.activeRate.toFixed(1)}%/h while working, working ${Math.round((f.duty ?? 0) * 100)}% of the time`)
+    }
+  }
+  const done = await read($, compacted)
+  if (done) lines.push(`last compaction: ${clockAt(done.at, t)}${done.before !== undefined ? `, ${tok(done.before)} → ${tok(done.after)}` : ''}`)
+  const adv = await adviceNow($, t)
+  lines.push(adv.level === 'none' ? 'compact: not needed now' : `compact: ${adv.why} (saves ~${tok(adv.saveTok)} per turn) — /pulse compact [focus]`)
   return lines.join('\n')
 }
 
 
 const fiveOf = (l: Live | null) => l?.windows.find(w => w.kind === 'five_hour')?.percentUsed
+
+const USAGE = '/pulse [stats|compact [what to keep]]'
 
 export const register: Register = (on, options) => {
   rt.ttlMs = options.cacheTtl === '5m' ? 5 * MIN : HOUR
@@ -301,27 +304,26 @@ export const register: Register = (on, options) => {
     try {
       await $.command.register({
         name: 'pulse',
-        description: 'Usage dashboard: /pulse [full|band|mini|hidden|stats]',
-        argumentHint: '[full|band|mini|hidden|stats]',
+        description: 'Usage dashboard: /pulse stats, or /pulse compact [what to keep] for a focused compaction',
+        argumentHint: '[stats|compact [focus]]',
       })
     } catch {
-      // The original usage-pulse still holds /pulse; turn it off to take the command over.
+      // Another plugin holds /pulse (the original usage-pulse): turn it off to take the command over.
     }
     const t = await $.clock.now()
     await update($, now, () => t)
-    const savedMode = (await $.store.get('mode')) as Mode | undefined
-    const m = savedMode && MODES.includes(savedMode) ? savedMode : 'band'
-    await update($, mode, () => m)
     const stored = ((await $.store.get('history')) ?? {}) as Record<string, Sample[]>
     await update($, history, () => stored)
     rt.profiles = ((await $.store.get('profiles')) ?? {}) as Record<string, Profile>
     rt.peaks = ((await $.store.get('peaks')) ?? {}) as Record<string, Peak[]>
     await learnAll($, stored, t)
-    const u = await $.session.usage()
-    const l = toLive(u, t)
-    await update($, live, () => l)
-    rt.lastCost = l.costUsd
-    rt.lastFive = fiveOf(l)
+    const u = await $.session.usage().catch(() => undefined)
+    if (u) {
+      const l = toLive(u, t)
+      await update($, live, () => l)
+      rt.lastCost = l.costUsd
+      rt.lastFive = fiveOf(l)
+    }
     const model = await $.session.model().catch(() => undefined)
     const envEffort = await $.env.get('CLAUDE_EFFORT').catch(() => undefined)
     const saved = ((await $.store.get('vibe')) ?? {}) as Vibe
@@ -331,18 +333,27 @@ export const register: Register = (on, options) => {
     rt.tick = $.clock.every(20_000, async () => {
       const at = await $.clock.now()
       await update($, now, () => at)
+      if (rt.isWorking || rt.isCompacting) return
       const c = await read($, cache)
       const cs = cacheState(c.lastAt, ttlMs, at)
-      if (!rt.isWorking && c.lastAt !== null && cs.state !== 'cold' && cs.left <= 3 * MIN && rt.coolWarnedFor !== c.lastAt) {
+      const adv = await adviceNow($, at)
+      if (c.lastAt !== null && cs.state !== 'cold' && cs.left <= 3 * MIN && rt.coolWarnedFor !== c.lastAt) {
         rt.coolWarnedFor = c.lastAt
-        $.ui.toast(`aurora-pulse: prompt cache goes cold in ${dur(cs.left)} — reply now to keep it warm`, { timeoutMs: 10000 })
+        const tail = adv.level !== 'none' ? ' — or let it go and compact then' : ' — reply now to keep it warm'
+        $.ui.toast(`aurora-pulse: prompt cache goes cold in ${dur(cs.left)}${tail}`, { timeoutMs: 10000 })
       }
-      await refreshStatus($)
+      // Each moment worth compacting is told once: a level change, or another 20% of context.
+      const l = await read($, live)
+      const told = `${adv.level}:${Math.floor((l?.ctxPercent ?? 0) / 20)}`
+      if ((adv.level === 'now' || adv.level === 'urgent') && rt.adviceToldFor !== told) {
+        rt.adviceToldFor = told
+        $.ui.toast(`aurora-pulse: ${adv.why} · /pulse compact`, { timeoutMs: 12000 })
+      }
     })
 
     rt.glow?.cancel()
     rt.glow = $.clock.every(180, async () => {
-      if ((rt.bars.length === 0 && rt.fx.length === 0) || (await read($, mode)) !== 'full') return
+      if (rt.bars.length === 0 && rt.fx.length === 0) return
       rt.phase = (rt.phase + 0.35) % (2 * Math.PI)
       rt.frame++
       for (const b of rt.bars) {
@@ -354,7 +365,6 @@ export const register: Register = (on, options) => {
       }
     })
 
-    await refreshStatus($)
     return next(e)
   })
 
@@ -365,18 +375,7 @@ export const register: Register = (on, options) => {
     await update($, live, () => l)
     await update($, now, () => at)
     if (e.changed.includes('rateLimits')) await record($, l, at)
-    await refreshStatus($)
     return next(e)
-  })
-
-  // After a compaction the last reply's context size is stale: show "–" until the next measure.
-  on('session.compact', async ($, e, next) => {
-    const result = await next(e)
-    if (e.trigger !== 'precompute' && e.agentId === undefined && !('skip' in result && result.skip)) {
-      await update($, live, prev => (prev ? { ...prev, ctxTokens: undefined, ctxPercent: undefined } : prev))
-      await refreshStatus($)
-    }
-    return result
   })
 
   on('prompt.submit', async ($, e, next) => {
@@ -415,12 +414,13 @@ export const register: Register = (on, options) => {
     rt.isWorking = false
     rt.secTick?.cancel()
     rt.secTick = undefined
-    await update($, activity, () => null)
+    await update($, activity, () => null).catch(() => undefined)
     const at = await $.clock.now()
     const u = e.usage
     const l = toLive(await $.session.usage(), at)
     const prev = await read($, live)
     await update($, live, () => ({ ...l, startedAt: prev?.startedAt ?? l.startedAt }))
+    await update($, turnCount, n => n + 1)
     if (u) {
       await update($, cache, c => ({
         lastAt: at,
@@ -443,12 +443,11 @@ export const register: Register = (on, options) => {
         fiveDelta: five !== undefined && rt.lastFive !== undefined ? five - rt.lastFive : undefined,
         model: u.model,
       }
-      await update($, turns, list => [...list, row].slice(-30))
+      await update($, turns, list => [...list, row].slice(-60))
       rt.lastCost = l.costUsd
       rt.lastFive = five
     }
     await update($, now, () => at)
-    await refreshStatus($)
     return result
   })
 
@@ -464,27 +463,51 @@ export const register: Register = (on, options) => {
     return yield* next(e)
   })
 
+  // Any compaction of the main conversation (/compact, auto, ours): the cached prefix is gone.
+  on('session.compact', async ($, e, next) => {
+    const r = await next(e)
+    if (e.agentId !== undefined || e.trigger === 'precompute' || r.skip !== undefined) return r
+    try {
+      const at = await $.clock.now()
+      const n = await read($, turnCount)
+      await update($, compacted, () => ({ at, before: r.tokensBefore, after: r.tokensAfter, turnsAt: n }))
+      await update($, cache, c => ({ ...c, lastAt: null, lastHit: undefined }))
+      // The last reply's context size is stale now: take the compacted size, or show none until the next measure.
+      await update($, live, prev => {
+        if (!prev) return prev
+        const after = r.tokensAfter
+        return { ...prev, ctxTokens: after, ctxPercent: after !== undefined && prev.ctxWindow ? (after / prev.ctxWindow) * 100 : undefined }
+      })
+      rt.adviceToldFor = ''
+      if (r.tokensBefore !== undefined) {
+        $.ui.toast(`aurora-pulse: compacted ${tok(r.tokensBefore)} → ${tok(r.tokensAfter)}`, { timeoutMs: 6000 })
+      }
+    } catch {
+      // Bookkeeping only: the compaction itself stands.
+    }
+    return r
+  })
+
   on('session.end', ($, e, next) => {
     if (e.reason === 'clear') {
       void update($, cache, () => EMPTY_CACHE)
       void update($, turns, () => [])
+      void update($, compacted, () => null)
+      void update($, turnCount, () => 0)
     }
     return next(e)
   })
 
-
   on('command.run', { command: 'pulse' }, async ($, e) => {
-    const arg = e.args.trim().toLowerCase()
-    if (arg === 'stats') return { text: await statsText($) }
-    if (MODES.includes(arg as Mode)) {
-      await setMode($, arg as Mode, true)
-      return { text: `${arg} mode` }
+    const raw = e.args.trim()
+    const [head, ...rest] = raw.split(/\s+/)
+    const arg = (head ?? "").toLowerCase()
+    if (arg === '' || arg === 'stats') return { text: await statsText($) }
+    if (arg === 'compact') {
+      const msg = await runCompact($, rest.join(' '))
+      return { text: msg || 'aurora-pulse: compacted' }
     }
-    if (arg !== '') return { text: '/pulse [full|band|mini|hidden|stats]' }
-    const m = await read($, mode)
-    const nextMode: Mode = m === 'full' ? 'band' : 'full'
-    await setMode($, nextMode, true)
-    return { text: `${nextMode} mode` }
+    return { text: USAGE }
   })
 
   on('ui.render', { component: 'AbovePromptList' }, async ($, e, next) =>
@@ -492,61 +515,29 @@ export const register: Register = (on, options) => {
   )
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const m = await read($, mode)
-    if (e.props.hasSurvey || (m !== 'band' && m !== 'full')) {
-      rt.bars = []
-      rt.fx = []
-      return next(e)
-    }
+    rt.bars = []
+    rt.fx = []
+    if (e.props.hasSurvey) return next(e)
     const l = await read($, live)
     const hist = await read($, history)
     const c = await read($, cache)
     const t = await read($, now)
-    const gauges = buildGauges(l, hist, c, t, ttlMs)
     const { Box, Text, Button } = $.ui.resolve(e)
     const cols = e.props.bodyColumns
     const isTerminal = e.surface === 'terminal'
     rt.bandId = e.requestId
-    rt.bars = []
-
-    if (m === 'band' && isTerminal) {
-      const segs: RenderChildren[] = gauges.map(g => (
-        <Box key={`b-${g.key}`} flexDirection="row" gap={1}>
-          <Text color={hex(g.ring.palette.to)}>{pie(g.ring.pct)}</Text>
-          <Text bold>{g.name}</Text>
-          <Text color={hex(g.ring.palette.to)}>{g.ring.center}</Text>
-          {cols >= 100 && g.sub !== '' && <Text dimColor>{g.sub}</Text>}
-        </Box>
-      ))
-      const bv = await read($, vibe)
-      const bm = modelInfo(bv.model)
-      const be = effortOf(bv.effort)
-      if (bm) segs.unshift(<Text key="vibe" bold>{`${bm.glyph} ${bm.name}${be ? ` · ${be}` : ''}`}</Text>)
-      const alert = shortest(l, hist, t)
-      if (alert) segs.push(<Text key="alert" color="warning">⚠ {alert.label} dry in {dur(alert.f.emptyIn)}</Text>)
-      if (l?.costUsd !== undefined) segs.push(<Text key="cost" dimColor>{usd(l.costUsd)}</Text>)
-      if (gauges.length === 0) segs.push(<Text key="wait" dimColor>usage-pulse · waiting for the first reply</Text>)
-      const below = await next(e)
-      return (
-        <Box flexDirection="column">
-          <Box key="pulse" flexDirection="row" columnGap={3} flexWrap="wrap">
-            {segs}
-            <Button key="open" label="◉ dash" plain onPress={() => setMode($, 'full', true)} />
-          </Box>
-          {below}
-        </Box>
-      )
-    }
 
     // The card: two rows, three columns split by thin rules. Limits ┊ ctx and cache ┊ session.
     const limits = (l?.windows ?? []).slice(0, 2).map(w => ({ w, f: forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind]) }))
     const alert = shortest(l, hist, t)
-    const mins = l ? Math.max(1, (t - l.startedAt) / MIN) : 1
-    const perHour = l?.costUsd !== undefined ? (l.costUsd / mins) * 60 : undefined
+    const perHour = costPerHour(l, await read($, turns), t)
 
-    // Every column stays; a narrow terminal squeezes the bars, then drops the side notes, then shortens the verdict.
     const costLine = `${usd(l?.costUsd)} · ${usd(perHour)}/h`
-    // The second line: a warning when a window runs dry before its reset, else how your past windows ended.
+    // The second line: a warning when a window runs dry before its reset; else when nonstop
+    // work would empty one before it resets; else how your past windows ended.
+    const tight = limits
+      .filter(x => x.f.nonstopIn !== undefined && x.f.resetIn !== undefined && x.f.nonstopIn < x.f.resetIn)
+      .sort((a, b) => a.f.nonstopIn! - b.f.nonstopIn!)[0]
     const p7 = pastStats(rt.peaks.seven_day ?? [], 4)
     const p5 = pastStats(rt.peaks.five_hour ?? [], 20)
     const pastBits = [p7.lastPeak !== undefined && `7d ${pctText(p7.lastPeak)}`, p5.avg !== undefined && `5h ⌀${pctText(p5.avg)}`].filter(
@@ -554,15 +545,22 @@ export const register: Register = (on, options) => {
     )
     const verdictLong = alert
       ? `⚠ ${alert.label} dry ${clockAt(t + (alert.f.emptyIn ?? 0), t)}`
-      : pastBits.length > 0
-        ? `prev ${pastBits.join(' · ')}`
-        : 'learning your usage…'
-    const verdictShort = alert ? `⚠ ${alert.label} dry ${dur(alert.f.emptyIn)}` : pastBits.length > 0 ? pastBits.join(' ') : 'learning…'
+      : tight
+        ? `nonstop: ${label(tight.w.kind)} dry ${dur(tight.f.nonstopIn)}`
+        : pastBits.length > 0
+          ? `prev ${pastBits.join(' · ')}`
+          : 'learning your usage…'
+    const verdictShort = alert
+      ? `⚠ ${alert.label} dry ${dur(alert.f.emptyIn)}`
+      : tight
+        ? `${label(tight.w.kind)} ∞→${dur(tight.f.nonstopIn)}`
+        : pastBits.length > 0
+          ? pastBits.join(' ')
+          : 'learning…'
     // Who is thinking and how hard: the model's chip over the effort strip, leftmost.
     const v = await read($, vibe)
     const model = modelInfo(v.model)
     const effort = effortOf(v.effort)
-    // At least as wide as left-undone's first column (12), so the band above lines up with this card.
     const vibeW = model || effort ? Math.max(12, model ? chipWidth(model) : 0, effort ? stripWidth(effort) : 0) : 0
     const FIXED = 21 + 12 + 9 + 1 + vibeW // limit texts with the estimate, ctx/cache texts, three rules with their gaps, a spare cell, the vibe
     const NOTES = 9
@@ -576,10 +574,10 @@ export const register: Register = (on, options) => {
 
     /** One glowing line bar; `tint` colors it along its length (heat by default). */
     const line = (key: string, width: number, pct: number, mark?: number, tint?: (at: number) => number) => {
-      rt.bars.push({ key, pct, mark, width, tint })
       if (!isTerminal) {
-        return <Text key={key} color={hex((tint ?? heat)(pct))}>{'━'.repeat(Math.round((pct / 100) * width)).padEnd(width, '─')}</Text>
+        return <Text key={key} color={hex((tint ?? heat)(pct))}>{'━'.repeat(Math.round((Math.max(0, Math.min(100, pct)) / 100) * width)).padEnd(width, '─')}</Text>
       }
+      rt.bars.push({ key, pct, mark, width, tint })
       const { Raster } = $.ui.resolve(e as typeof e & { surface: 'terminal' })
       const b = barCells(width, pct, mark, rt.phase, tint)
       return <Raster key={key} columns={b.columns} rows={1} cells={b.cells} />
@@ -607,11 +605,24 @@ export const register: Register = (on, options) => {
     const cacheColor = cs.state === 'cooling' ? hex(PALETTE.ctx.to) : cs.state === 'cold' ? hex(PALETTE.hot.to) : hex(PALETTE.cache.to)
     const lastHit = c.lastHit ?? hitRate(c.read, c.write, c.input)
 
+    const below = await next(e)
     if (limits.length === 0 && ctxPct === undefined && cs.state === 'none') {
-      return <Text dimColor>usage-pulse · waiting for the first reply</Text>
+      rt.bars = []
+      rt.fx = []
+      return (
+        <Box flexDirection="column">
+          <Box key="wait"><Text dimColor>aurora-pulse · waiting for the first reply</Text></Box>
+          {below}
+        </Box>
+      )
     }
 
-    // Desktop and mobile: the whole row as one SVG that scales to fit its slot.
+    const adv = await adviceNow($, t)
+    const showAdvice = adv.level !== 'none' && e.props.maxRows >= 4
+    const advColor = adv.level === 'urgent' ? 'error' : adv.level === 'now' ? 'warning' : 'subtle'
+    const advText = `⇣ ${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
+
+    // Desktop and mobile: the whole row as one SVG that scales to fit its slot, advice under it.
     if (e.surface === 'desktop' || e.surface === 'mobile') {
       const { Svg } = $.ui.resolve(e)
       const winPal = (kind: string) => PALETTE[kind] ?? PALETTE.five_hour!
@@ -648,68 +659,80 @@ export const register: Register = (on, options) => {
       const act = await read($, activity)
       const doing = act ? `${act.text} · ${secs(t - act.since)}` : undefined
       const svg = rowSvg(row, usd(l?.costUsd), `${usd(perHour)}/h`, verdictShort, Boolean(alert), doing)
-      const below = await next(e)
+      const advHex = adv.level === 'urgent' ? '#e5675a' : adv.level === 'now' ? '#e0a84a' : '#7f97a3'
       return (
         <Box flexDirection="column">
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
             <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
           </Box>
+          {showAdvice && (
+            <Box key="advice" flexDirection="row" gap="sm" alignItems="center" paddingX="sm">
+              <Text size="caption" color={advHex} wrap="truncate-end">{advText}</Text>
+              {!e.props.isWorking && <Button key="compact" label="compact" plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />}
+            </Box>
+          )}
           {below}
         </Box>
       )
     }
 
-    const below = await next(e)
     return (
       <Box flexDirection="column">
-      <Box key="pulse" flexDirection="row" columnGap={1}>
-        {vibeW > 0 && (
-          <Box flexDirection="column" flexShrink={0} alignItems="center">
-            {model ? fxRaster('vibe-model', f => chipCells(model, f, vibeW), animated) : <Text> </Text>}
-            {effort ? fxRaster('vibe-effort', f => stripCells(effort, f, vibeW), animated) : <Text dimColor>effort –</Text>}
+        <Box key="pulse" flexDirection="row" columnGap={1}>
+          {vibeW > 0 && (
+            <Box flexDirection="column" flexShrink={0} alignItems="center">
+              {model ? fxRaster('vibe-model', f => chipCells(model, f, vibeW), animated) : <Text> </Text>}
+              {effort ? fxRaster('vibe-effort', f => stripCells(effort, f, vibeW), animated) : <Text dimColor>effort –</Text>}
+            </Box>
+          )}
+          {vibeW > 0 && rule('r0')}
+          <Box flexDirection="column" flexShrink={0}>
+            {limits.length === 0 && <Text dimColor>no limits (API key)</Text>}
+            {limits.map(({ w, f }) => (
+              <Box key={`w-${w.kind}`} flexDirection="row" gap={1}>
+                <Text bold>{label(w.kind).padEnd(2)}</Text>
+                {line(`bar-${w.kind}`, barW, w.percentUsed, f.elapsedPct)}
+                <Text bold color={hex(heat(w.percentUsed))}>{pctText(w.percentUsed).padStart(4)}</Text>
+                <Text dimColor>{f.resetIn !== undefined ? `↻${dur(f.resetIn)}`.padEnd(6) : ''.padEnd(6)}</Text>
+                <Text color={f.atReset !== undefined ? hex(heat(f.atReset)) : 'subtle'} dimColor={f.method !== 'profile'}>
+                  {f.atReset !== undefined ? `→${pctText(f.atReset)}`.padEnd(5) : '→ –  '}
+                </Text>
+              </Box>
+            ))}
+          </Box>
+          {rule('r1')}
+          <Box flexDirection="column" flexShrink={0}>
+            <Box key="ctx" flexDirection="row" gap={1}>
+              <Text bold>ctx  </Text>
+              {line('bar-ctx', midW, ctxPct ?? 0)}
+              <Text bold color={hex(heat(ctxPct ?? 0))}>{pctText(ctxPct).padStart(4)}</Text>
+              {showNotes && <Text dimColor>{l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}` : ''}</Text>}
+            </Box>
+            <Box key="cache" flexDirection="row" gap={1}>
+              <Text bold>cache</Text>
+              {line('bar-cache', midW, cs.warmth * 100, undefined, cacheTint)}
+              <Text bold color={cs.state === 'none' ? 'subtle' : cacheColor}>
+                {(cs.state === 'none' ? '–' : cs.left ? dur(cs.left) : 'cold').padStart(4)}
+              </Text>
+              {showNotes && <Text dimColor>{lastHit !== undefined ? `hit ${pctText(lastHit)}` : ''}</Text>}
+            </Box>
+          </Box>
+          {rule('r2')}
+          <Box flexDirection="column" flexShrink={0}>
+            <Text>
+              <Text bold>{usd(l?.costUsd)}</Text>
+              <Text dimColor>{costLine.slice(usd(l?.costUsd).length)}</Text>
+            </Text>
+            <Text color={alert ? 'warning' : 'subtle'}>{verdictText}</Text>
+          </Box>
+        </Box>
+        {showAdvice && (
+          <Box key="advice" flexDirection="row" gap={1}>
+            <Text color={advColor} wrap="truncate-end">{advText}</Text>
+            {!e.props.isWorking && <Button key="compact" label="compact" plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />}
           </Box>
         )}
-        {vibeW > 0 && rule('r0')}
-        <Box flexDirection="column" flexShrink={0}>
-          {limits.map(({ w, f }) => (
-            <Box key={`w-${w.kind}`} flexDirection="row" gap={1}>
-              <Text bold>{label(w.kind).padEnd(2)}</Text>
-              {line(`bar-${w.kind}`, barW, w.percentUsed, f.elapsedPct)}
-              <Text bold color={hex(heat(w.percentUsed))}>{pctText(w.percentUsed).padStart(4)}</Text>
-              <Text dimColor>{f.resetIn !== undefined ? `↻${dur(f.resetIn)}`.padEnd(6) : ''.padEnd(6)}</Text>
-              <Text color={f.atReset !== undefined ? hex(heat(f.atReset)) : 'subtle'} dimColor={f.method !== 'profile'}>
-                {f.atReset !== undefined ? `→${pctText(f.atReset)}`.padEnd(5) : '→ –  '}
-              </Text>
-            </Box>
-          ))}
-        </Box>
-        {rule('r1')}
-        <Box flexDirection="column" flexShrink={0}>
-          <Box key="ctx" flexDirection="row" gap={1}>
-            <Text bold>ctx  </Text>
-            {line('bar-ctx', midW, ctxPct ?? 0)}
-            <Text bold color={hex(heat(ctxPct ?? 0))}>{pctText(ctxPct).padStart(4)}</Text>
-            {showNotes && <Text dimColor>{l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}` : ''}</Text>}
-          </Box>
-          <Box key="cache" flexDirection="row" gap={1}>
-            <Text bold>cache</Text>
-            {line('bar-cache', midW, cs.warmth * 100, undefined, cacheTint)}
-            <Text bold color={cs.state === 'none' ? 'subtle' : cacheColor}>
-              {(cs.state === 'none' ? '–' : cs.left ? dur(cs.left) : 'cold').padStart(4)}
-            </Text>
-            {showNotes && <Text dimColor>{lastHit !== undefined ? `hit ${pctText(lastHit)}` : ''}</Text>}
-          </Box>
-        </Box>
-        {rule('r2')}
-        <Box flexDirection="column" flexShrink={0}>
-          <Text>
-            <Text bold>{usd(l?.costUsd)}</Text>
-            <Text dimColor>{costLine.slice(usd(l?.costUsd).length)}</Text>
-          </Text>
-          <Text color={alert ? 'warning' : 'subtle'}>{verdictText}</Text>
-        </Box>
-      </Box>
-      {below}
+        {below}
       </Box>
     )
   })

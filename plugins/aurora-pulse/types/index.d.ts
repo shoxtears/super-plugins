@@ -1,5 +1,3 @@
-export type Mode = 'full' | 'band' | 'mini' | 'hidden'
-
 /** One rate-limit window as the engine reports it. */
 export type Window = { kind: string; percentUsed: number; resetsAt?: string }
 
@@ -40,19 +38,24 @@ export type Cache = {
 /** What the main loop is doing right now, and since when (ms). */
 export type Activity = { text: string; since: number }
 
+/** The last compaction of the main conversation. */
+export type Compacted = { at: number; before?: number; after?: number; turnsAt: number }
+
 /** The main loop's model and effort, as the last request named them. */
 export type Vibe = { model?: string; effort?: string | number }
 
 declare module 'claude-code' {
   interface PluginState {
     'aurora-pulse': {
-      mode: Mode
       now: number
       live: Live | null
       turns: TurnRow[]
       cache: Cache
       history: Record<string, Sample[]>
       vibe: Vibe
+      compacted: Compacted | null
+      /** Main-loop turns finished this session. */
+      turnCount: number
       activity: Activity | null
     }
   }

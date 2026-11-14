@@ -1,7 +1,7 @@
 {
   "name": "aurora-pulse",
-  "version": "1.0.0",
-  "description": "Aurora restyle of usage-pulse: limits, context, cache and cost as glowing ring gauges on Desktop. Usage dashboard: 5h/7d limits with reset countdown, pace and run-out forecast, context fill, prompt-cache warmth and hit rate, cost burn and recent turns. Modes: full pane, band, status line, hidden (alerts only).",
+  "version": "1.1.0",
+  "description": "Aurora restyle of usage-pulse 1.1.0: one clean row above the prompt on Desktop (limits with forecast, context, cache, cost, live \"what Claude is doing\"), smart compaction advice with a one-press focused /compact.",
   "types": "./types/index.d.ts",
   "userConfig": {
     "cacheTtl": {

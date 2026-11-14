@@ -7,7 +7,7 @@ A shared marketplace of Claude Code mods. Add yours under `plugins/<name>/` and 
 | Mod | What it does |
 | --- | --- |
 | `aurora-fjord` | Theme for the desktop and mobile apps: a clear night sky with soft, slowly drifting aurora blobs behind frosted panels, a pastel dawn in light mode. `/aurora [auto\|night\|dawn] [calm\|normal\|vivid\|still] [glass 0-100] [reset]` tunes it. |
-| `aurora-pulse` | One clean row above the prompt: 5h and 7d limits (used, elapsed tick, forecast at reset), context, prompt-cache warmth and hit rate, cost and burn rate, plus a live "what Claude is doing" line while a turn runs. `/pulse [full\|band\|mini\|hidden\|stats]`. |
+| `aurora-pulse` | One clean row above the prompt: 5h and 7d limits (used, elapsed tick, forecast at reset), context, prompt-cache warmth and hit rate, cost and burn rate, plus a live "what Claude is doing" line while a turn runs. `/pulse [stats\|compact [what to keep]]` — stats, or a focused compaction. Also advises when compacting pays off (cold cache, a limit running dry, context near auto-compact). |
 
 ## Install
 
