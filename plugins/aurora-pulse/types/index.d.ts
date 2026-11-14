@@ -1,0 +1,59 @@
+export type Mode = 'full' | 'band' | 'mini' | 'hidden'
+
+/** One rate-limit window as the engine reports it. */
+export type Window = { kind: string; percentUsed: number; resetsAt?: string }
+
+/** One reading of a window: time, percent used, reset time (ms). */
+export type Sample = { t: number; p: number; r?: number }
+
+export type Live = {
+  windows: Window[]
+  ctxTokens?: number
+  ctxWindow: number
+  ctxPercent?: number
+  costUsd?: number
+  startedAt: number
+}
+
+export type TurnRow = {
+  at: number
+  ms: number
+  tokens: number
+  read: number
+  write: number
+  input: number
+  output: number
+  costUsd?: number
+  fiveDelta?: number
+  model?: string
+}
+
+export type Cache = {
+  lastAt: number | null
+  read: number
+  write: number
+  input: number
+  output: number
+  lastHit?: number
+}
+
+/** What the main loop is doing right now, and since when (ms). */
+export type Activity = { text: string; since: number }
+
+/** The main loop's model and effort, as the last request named them. */
+export type Vibe = { model?: string; effort?: string | number }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'aurora-pulse': {
+      mode: Mode
+      now: number
+      live: Live | null
+      turns: TurnRow[]
+      cache: Cache
+      history: Record<string, Sample[]>
+      vibe: Vibe
+      activity: Activity | null
+    }
+  }
+}

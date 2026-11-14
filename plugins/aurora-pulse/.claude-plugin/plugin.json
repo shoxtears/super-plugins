@@ -1,0 +1,18 @@
+{
+  "name": "aurora-pulse",
+  "version": "1.0.0",
+  "description": "Aurora restyle of usage-pulse: limits, context, cache and cost as glowing ring gauges on Desktop. Usage dashboard: 5h/7d limits with reset countdown, pace and run-out forecast, context fill, prompt-cache warmth and hit rate, cost burn and recent turns. Modes: full pane, band, status line, hidden (alerts only).",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "cacheTtl": {
+      "type": "string",
+      "title": "Prompt cache lifetime",
+      "description": "How long the main thread's prompt cache stays warm after the last reply: 1h on a subscription with the 1-hour cache, 5m otherwise.",
+      "options": [
+        "1h",
+        "5m"
+      ],
+      "default": "1h"
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "super-plugins",
+  "owner": { "name": "shoxtears" },
+  "description": "Shared Claude Code mods by shoxtears and friends",
+  "plugins": [
+    {
+      "name": "aurora-fjord",
+      "source": "./plugins/aurora-fjord",
+      "description": "Aurora theme: clear night sky with soft drifting aurora blobs, pastel dawn in light mode, /aurora to tune it"
+    },
+    {
+      "name": "aurora-pulse",
+      "source": "./plugins/aurora-pulse",
+      "description": "Usage row above the prompt: 5h/7d limits with forecast, context, cache, cost, and what Claude is doing right now"
+    }
+  ]
+}
