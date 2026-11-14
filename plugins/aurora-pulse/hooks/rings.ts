@@ -58,3 +58,12 @@ ${doing
   : `<text x="${ROW_W}" y="28" text-anchor="end" ${FONT} font-size="11" fill="${warn ? '#e0a84a' : MUTED}">${esc(verdict)}</text>`}
 </svg>`
 }
+
+/** The compaction advice as one line in the row's own type, so it sits flush under the gauges. */
+export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: number): string {
+  const color = level === 'urgent' ? '#e5675a' : level === 'now' ? '#e0a84a' : '#7f97a3'
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 18" width="${width}" height="18">
+<circle cx="4" cy="9" r="3" fill="${color}" opacity=".9"/>
+<text x="13" y="13" ${FONT} font-size="11.5" fill="${color}">${esc(text)}</text>
+</svg>`
+}

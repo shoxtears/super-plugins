@@ -25,7 +25,7 @@ import {
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
 import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
-import { rowSvg } from './rings.ts'
+import { ROW_W, adviceSvg, rowSvg } from './rings.ts'
 import type { RowGauge } from './rings.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
@@ -658,17 +658,22 @@ export const register: Register = (on, options) => {
       })
       const act = await read($, activity)
       const doing = act ? `${act.text} · ${secs(t - act.since)}` : undefined
-      const svg = rowSvg(row, usd(l?.costUsd), `${usd(perHour)}/h`, verdictShort, Boolean(alert), doing)
-      const advHex = adv.level === 'urgent' ? '#e5675a' : adv.level === 'now' ? '#e0a84a' : '#7f97a3'
+      const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
+      const svg = rowSvg(row, usd(l?.costUsd), rate, verdictShort, Boolean(alert), doing)
+      const advLine = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
       return (
         <Box flexDirection="column">
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
             <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
           </Box>
-          {showAdvice && (
-            <Box key="advice" flexDirection="row" gap="sm" alignItems="center" paddingX="sm">
-              <Text size="caption" color={advHex} wrap="truncate-end">{advText}</Text>
-              {!e.props.isWorking && <Button key="compact" label="compact" plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />}
+          {showAdvice && adv.level !== 'none' && (
+            <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" paddingX="xs">
+              <Svg source={adviceSvg(advLine, adv.level, ROW_W - 90)} alt={advLine} />
+              {!e.props.isWorking && (
+                <Button key="compact" dimColor onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+                  <Text size="caption">compact ↵</Text>
+                </Button>
+              )}
             </Box>
           )}
           {below}
