@@ -27,6 +27,8 @@ export type RowGauge = {
   elapsed?: number
   /** Forecast at reset, 0–100: a faint extension of the bar. */
   forecast?: number
+  /** Where something fires, 0–100 (auto-compaction): an amber tick. */
+  mark?: number
 }
 
 function cell(g: RowGauge, x: number, i: number): string {
@@ -35,6 +37,7 @@ function cell(g: RowGauge, x: number, i: number): string {
   const fc = g.forecast === undefined ? 0 : (clamp(g.forecast) / 100) * w
   const ghost = fc > used ? `<rect x="${x + used}" y="24" width="${(fc - used).toFixed(1)}" height="3" fill="url(#g${i})" opacity=".28"/>` : ''
   const tick = g.elapsed === undefined ? '' : `<rect x="${(x + (clamp(g.elapsed) / 100) * w - 0.75).toFixed(1)}" y="22.5" width="1.5" height="6" rx=".75" fill="${TEXT}" opacity=".7"/>`
+  const mark = g.mark === undefined || g.mark >= 100 ? '' : `<rect x="${(x + (clamp(g.mark) / 100) * w - 1).toFixed(1)}" y="21.5" width="2" height="8" rx="1" fill="#f2b34c"/>`
   return `
 <defs><linearGradient id="g${i}" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${g.from}"/><stop offset="1" stop-color="${g.to}"/></linearGradient>
 <clipPath id="c${i}"><rect x="${x}" y="24" width="${w}" height="3" rx="1.5"/></clipPath></defs>
@@ -45,7 +48,7 @@ function cell(g: RowGauge, x: number, i: number): string {
   ${ghost}
   <rect x="${x}" y="24" width="${Math.max(2, used).toFixed(1)}" height="3" fill="url(#g${i})"/>
 </g>
-${tick}`
+${tick}${mark}`
 }
 
 export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: string, warn: boolean, doing?: string): string {

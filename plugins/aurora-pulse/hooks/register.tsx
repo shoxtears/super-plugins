@@ -150,6 +150,23 @@ const rt = {
   /** The advice last toasted, so each moment is told once. */
   adviceToldFor: '',
   isCompacting: false,
+  /** A Compact asked for while a turn ran: it runs when the turn ends. */
+  compactQueued: false,
+  /** Where auto-compaction fires, in tokens; undefined when it is off or not read yet. */
+  autoAt: undefined as number | undefined,
+  autoOn: undefined as boolean | undefined,
+}
+
+/** Reads the auto-compact threshold: a local estimate, no API call. */
+async function readAutoCompact($: EngineInterface) {
+  try {
+    const b = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
+    if (!b) return
+    rt.autoOn = b.isAutoCompactEnabled
+    rt.autoAt = b.isAutoCompactEnabled ? b.autoCompactThreshold : undefined
+  } catch {
+    // Leave the last reading.
+  }
 }
 
 /** Learns the new hours into each window's profile and folds finished windows into the peaks. */
@@ -231,13 +248,21 @@ async function focusFor($: EngineInterface, extra: string): Promise<string> {
 
 async function runCompact($: EngineInterface, extra = ''): Promise<string> {
   if (rt.isCompacting) return 'aurora-pulse: already compacting'
+  if (rt.isWorking) {
+    rt.compactQueued = true
+    return 'aurora-pulse: compact queued — runs when this turn ends'
+  }
   rt.isCompacting = true
   try {
     const r = await $.session.compact({ instructions: await focusFor($, extra) })
     return r.skip !== undefined ? `aurora-pulse: compaction skipped (${r.skip})` : ''
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err)
-    return `aurora-pulse: could not compact${/turn/i.test(why) ? ' while a turn runs — try once it ends' : `: ${why}`}`
+    if (/turn/i.test(why)) {
+      rt.compactQueued = true
+      return 'aurora-pulse: compact queued — runs when this turn ends'
+    }
+    return `aurora-pulse: could not compact: ${why}`
   } finally {
     rt.isCompacting = false
   }
@@ -327,6 +352,7 @@ export const register: Register = (on, options) => {
       rt.lastCost = l.costUsd
       rt.lastFive = fiveOf(l)
     }
+    void readAutoCompact($)
     const model = await $.session.model().catch(() => undefined)
     const envEffort = await $.env.get('CLAUDE_EFFORT').catch(() => undefined)
     const saved = ((await $.store.get('vibe')) ?? {}) as Vibe
@@ -418,6 +444,10 @@ export const register: Register = (on, options) => {
     rt.secTick?.cancel()
     rt.secTick = undefined
     await update($, activity, () => null).catch(() => undefined)
+    if (rt.compactQueued) {
+      rt.compactQueued = false
+      void $.clock.after(300, () => runCompact($).then(m => m && $.ui.toast(m)))
+    }
     const at = await $.clock.now()
     const u = e.usage
     const l = toLive(await $.session.usage(), at)
@@ -482,6 +512,8 @@ export const register: Register = (on, options) => {
         return { ...prev, ctxTokens: after, ctxPercent: after !== undefined && prev.ctxWindow ? (after / prev.ctxWindow) * 100 : undefined }
       })
       rt.adviceToldFor = ''
+      rt.compactQueued = false
+      void readAutoCompact($)
       if (r.tokensBefore !== undefined) {
         $.ui.toast(`aurora-pulse: compacted ${tok(r.tokensBefore)} → ${tok(r.tokensAfter)}`, { timeoutMs: 6000 })
       }
@@ -643,10 +675,11 @@ export const register: Register = (on, options) => {
       }))
       row.push({
         label: 'ctx',
-        value: pctText(ctxPct),
+        value: l?.ctxTokens !== undefined ? tok(l.ctxTokens) : pctText(ctxPct),
         valueColor: hex(heat(ctxPct ?? 0)),
-        note: l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}` : '',
+        note: rt.autoAt !== undefined ? `auto ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : '',
         pct: ctxPct ?? 0,
+        mark: rt.autoAt !== undefined && l?.ctxWindow ? (rt.autoAt / l.ctxWindow) * 100 : undefined,
         from: hex(PALETTE.ctx!.from),
         to: hex(PALETTE.ctx!.to),
       })
@@ -714,7 +747,7 @@ export const register: Register = (on, options) => {
               <Text bold>ctx  </Text>
               {line('bar-ctx', midW, ctxPct ?? 0)}
               <Text bold color={hex(heat(ctxPct ?? 0))}>{pctText(ctxPct).padStart(4)}</Text>
-              {showNotes && <Text dimColor>{l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}` : ''}</Text>}
+              {showNotes && <Text dimColor>{l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}${rt.autoAt !== undefined ? ` · auto ${tok(rt.autoAt)}` : ''}` : ''}</Text>}
             </Box>
             <Box key="cache" flexDirection="row" gap={1}>
               <Text bold>cache</Text>
