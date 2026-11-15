@@ -359,12 +359,24 @@ async function focusFor($: EngineInterface, extra: string): Promise<string> {
     .join('\n')
 }
 
+/**
+ * Runs /compact as if typed: the engine queues it and runs it once the session is idle, so a
+ * press mid-turn works too. Falls back to the direct call if the command route is refused.
+ */
 async function runCompact($: EngineInterface, extra = ''): Promise<string> {
   if (rt.isCompacting) return 'aurora-pulse: already compacting'
-  if (rt.isWorking) {
-    rt.compactQueued = true
-    return 'aurora-pulse: compact queued — runs when this turn ends'
+  try {
+    const busy = rt.isWorking
+    void $.command.run({ command: 'compact', args: await focusFor($, extra) }).catch(err => {
+      $.ui.toast(`aurora-pulse: compact failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+    return busy ? 'aurora-pulse: compact queued — runs when this turn ends' : ''
+  } catch {
+    return directCompact($, extra)
   }
+}
+
+async function directCompact($: EngineInterface, extra: string): Promise<string> {
   rt.isCompacting = true
   try {
     const r = await $.session.compact({ instructions: await focusFor($, extra) })
@@ -726,7 +738,8 @@ export const register: Register = (on, options) => {
     const arg = (head ?? "").toLowerCase()
     if (arg === '' || arg === 'stats') return { text: await statsText($) }
     if (arg === 'compact') {
-      const msg = await runCompact($, rest.join(' '))
+      // /pulse runs between turns already: call the compaction directly (a command from inside a command waits on itself).
+      const msg = await directCompact($, rest.join(' '))
       return { text: msg || 'aurora-pulse: compacted' }
     }
     return { text: USAGE }
