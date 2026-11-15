@@ -971,10 +971,15 @@ export const register: Register = (on, options) => {
           )}
           {!cp && showAdvice && adv.level !== 'none' && (
             <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
-              <Svg source={adviceSvg(clip(advLine, ADV_MAX), adv.level, ROW_W - 110)} alt={withSave} />
-              <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
-                {e.props.isWorking ? 'Compact after turn' : 'Compact'}
-              </Button>
+              {/* The card gives way to a narrow slot; the button keeps its full width. */}
+              <Box key="card" flexGrow={1} flexShrink={1} minWidth={0}>
+                <Svg source={adviceSvg(clip(advLine, ADV_MAX), adv.level, ROW_W - 110)} alt={withSave} />
+              </Box>
+              <Box key="btn" flexShrink={0}>
+                <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+                  Compact
+                </Button>
+              </Box>
             </Box>
           )}
           {below}
