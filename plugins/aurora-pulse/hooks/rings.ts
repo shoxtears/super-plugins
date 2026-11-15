@@ -52,10 +52,13 @@ export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: 
   const cells = gauges.slice(0, 4).map((g, i) => cell(g, i * (CELL_W + GAP), i)).join('')
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${ROW_W} ${ROW_H}" width="${ROW_W}" height="${ROW_H}">
 ${cells}
+<defs><clipPath id="rc"><rect x="${4 * (CELL_W + GAP) - 4}" y="0" width="${ROW_W - 4 * (CELL_W + GAP) + 4}" height="${ROW_H}"/></clipPath></defs>
+<g clip-path="url(#rc)">
 <text x="${ROW_W}" y="14" text-anchor="end" ${FONT} font-size="13"><tspan font-weight="600" fill="${TEXT}">${esc(cost)}</tspan><tspan dx="6" font-size="11" fill="${MUTED}">${esc(rate)}</tspan></text>
 ${doing
   ? `<circle cx="${ROW_W - 4}" cy="24.5" r="3" fill="#2fe0c0"><animate attributeName="opacity" values="1;.25;1" dur="1.4s" repeatCount="indefinite"/></circle><text x="${ROW_W - 12}" y="28" text-anchor="end" ${FONT} font-size="11" fill="#9fdcd0">${esc(doing)}</text>`
   : `<text x="${ROW_W}" y="28" text-anchor="end" ${FONT} font-size="11" fill="${warn ? '#e0a84a' : MUTED}">${esc(verdict)}</text>`}
+</g>
 </svg>`
 }
 
@@ -64,6 +67,7 @@ export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: 
   const color = level === 'urgent' ? '#e5675a' : level === 'now' ? '#e0a84a' : '#7f97a3'
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 18" width="${width}" height="18">
 <circle cx="4" cy="9" r="3" fill="${color}" opacity=".9"/>
-<text x="13" y="13" ${FONT} font-size="11.5" fill="${color}">${esc(text)}</text>
+<defs><clipPath id="ac"><rect x="0" y="0" width="${width}" height="18"/></clipPath></defs>
+<text x="13" y="13" ${FONT} font-size="11.5" fill="${color}" clip-path="url(#ac)">${esc(text)}</text>
 </svg>`
 }

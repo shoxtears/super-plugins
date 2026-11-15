@@ -40,8 +40,8 @@ type Settings = { sky: Sky; intensity: Intensity; glass: number }
 const DEFAULTS: Settings = { sky: 'auto', intensity: 'normal', glass: 0.66 }
 const KEY = 'settings'
 
-const SKY_RU: Record<Sky, string> = { auto: 'по системе', night: 'ночь', dawn: 'рассвет' }
-const INT_RU: Record<Intensity, string> = { calm: 'спокойно', normal: 'обычно', vivid: 'ярко', still: 'без движения' }
+const SKY_LABEL: Record<Sky, string> = { auto: 'follows system', night: 'night', dawn: 'dawn' }
+const INT_LABEL: Record<Intensity, string> = { calm: 'calm', normal: 'normal', vivid: 'vivid', still: 'still' }
 
 // Whatever an older version stored, come back with a valid Settings.
 const shape = (raw: unknown): Settings => {
@@ -64,15 +64,15 @@ const apply = async ($: EngineInterface, s: Settings) => {
 }
 
 const describe = (s: Settings) =>
-  `Aurora: небо — ${SKY_RU[s.sky]}, сияние — ${INT_RU[s.intensity]}, стекло — ${Math.round(s.glass * 100)}%`
+  `Aurora: sky ${SKY_LABEL[s.sky]} · glow ${INT_LABEL[s.intensity]} · glass ${Math.round(s.glass * 100)}%`
 
 const HELP = [
-  'Использование: /aurora [параметры]',
-  '  auto | night | dawn        — небо: по системе, всегда ночь, всегда рассвет',
-  '  calm | normal | vivid | still — сила и скорость сияния',
-  '  glass <0–100>              — непрозрачность панелей поверх фона',
-  '  reset                      — вернуть по умолчанию',
-  'Можно комбинировать: /aurora night vivid glass 45',
+  'Usage: /aurora [options]',
+  '  auto | night | dawn            sky: follow the system, always night, always dawn',
+  '  calm | normal | vivid | still  how bright and fast the glow moves',
+  '  glass <0-100>                  opacity of the frosted panels',
+  '  reset                          back to defaults',
+  'Combine them: /aurora night vivid glass 45',
 ].join('\n')
 
 export const register: Register = on => {
@@ -84,7 +84,7 @@ export const register: Register = on => {
 
     await $.command.register({
       name: 'aurora',
-      description: 'Настроить тему Aurora Fjord: небо, яркость сияния, стекло',
+      description: 'Tune the Aurora theme: sky, glow, glass',
       argumentHint: '[auto|night|dawn] [calm|normal|vivid|still] [glass 0-100] [reset]',
       immediate: true,
     })
@@ -116,7 +116,7 @@ export const register: Register = on => {
           s = { ...s, glass: n / 100 }
           i++
         } else {
-          unknown.push('glass (нужно число 0–100)')
+          unknown.push('glass (needs a number 0-100)')
         }
       } else {
         unknown.push(w)
@@ -124,7 +124,7 @@ export const register: Register = on => {
     }
 
     if (unknown.length > 0) {
-      return { text: `Не понял: ${unknown.join(', ')}\n\n${HELP}`, isTextDisplayOnly: true }
+      return { text: `Didn't get: ${unknown.join(', ')}\n\n${HELP}`, isTextDisplayOnly: true }
     }
 
     await $.store.set(KEY, s)

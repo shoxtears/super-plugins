@@ -33,38 +33,41 @@ const secs = (ms: number) => {
   const v = Math.max(0, Math.floor(ms / 1000))
   return v < 60 ? `${v}s` : `${Math.floor(v / 60)}m${String(v % 60).padStart(2, '0')}s`
 }
+/** The activity corner: the phrase clipped so phrase and time stay within `max` characters. */
+const DOING_MAX = 26
+const doingText = (text: string, time: string, max: number) => `${clip(text.replace(/\s+/g, ' ').trim(), Math.max(6, max - time.length - 3))} · ${time}`
 const clip = (t: string, n = 34) => (t.length > n ? `${t.slice(0, n - 1)}…` : t)
 
-/** One plain phrase for what a tool call is doing (whats-agent-doing style). */
+/** One plain phrase for what a tool call is doing (whats-agent-doing style). Short: it shares a corner of the row. */
 function describeCall(tool: string, a: Record<string, unknown>): string {
   switch (tool) {
     case 'Read':
-      return `читает ${base(a.file_path)}`
+      return `reading ${base(a.file_path)}`
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit':
-      return `правит ${base(a.file_path ?? a.notebook_path)}`
+      return `editing ${base(a.file_path ?? a.notebook_path)}`
     case 'Write':
-      return `пишет ${base(a.file_path)}`
+      return `writing ${base(a.file_path)}`
     case 'Bash':
-      return typeof a.description === 'string' && a.description !== '' ? clip(a.description) : 'запускает команду'
+      return typeof a.description === 'string' && a.description !== '' ? a.description : 'running a command'
     case 'Grep':
     case 'Glob':
-      return `ищет ${clip(String(a.pattern ?? ''), 22)}`
+      return `searching ${String(a.pattern ?? '')}`
     case 'WebSearch':
-      return `гуглит ${clip(String(a.query ?? ''), 24)}`
+      return `web: ${String(a.query ?? '')}`
     case 'WebFetch':
-      return 'читает страницу'
+      return 'reading a page'
     case 'Agent':
     case 'Task':
-      return `агент: ${clip(String(a.description ?? 'работает'), 26)}`
+      return `agent: ${String(a.description ?? 'working')}`
     case 'Skill':
-      return `скилл ${String(a.skill ?? '')}`
+      return `skill ${String(a.skill ?? '')}`
     case 'ToolSearch':
-      return 'подгружает инструменты'
+      return 'loading tools'
     default:
-      if (tool.startsWith('mcp__')) return `вызывает ${clip(tool.split('__').slice(1).join(' · '), 28)}`
-      return clip(tool)
+      if (tool.startsWith('mcp__')) return tool.split('__').slice(1).join(' ')
+      return tool
   }
 }
 
@@ -382,7 +385,7 @@ export const register: Register = (on, options) => {
     rt.isWorking = true
     await $.clock
       .now()
-      .then(at => update($, activity, () => ({ text: 'думает', since: at })))
+      .then(at => update($, activity, () => ({ text: 'thinking', since: at })))
       .catch(() => undefined)
     // Tick once a second while working so the elapsed time counts up.
     rt.secTick?.cancel()
@@ -404,7 +407,7 @@ export const register: Register = (on, options) => {
         .catch(() => undefined)
     await mark(describeCall(String(e.tool), a))
     const result = await next(e)
-    await mark('думает')
+    await mark('thinking')
     return result
   })
 
@@ -622,6 +625,7 @@ export const register: Register = (on, options) => {
     const advColor = adv.level === 'urgent' ? 'error' : adv.level === 'now' ? 'warning' : 'subtle'
     const advText = `⇣ ${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
 
+    const act = await read($, activity)
     // Desktop and mobile: the whole row as one SVG that scales to fit its slot, advice under it.
     if (e.surface === 'desktop' || e.surface === 'mobile') {
       const { Svg } = $.ui.resolve(e)
@@ -656,24 +660,18 @@ export const register: Register = (on, options) => {
         from: hex(cachePal.from),
         to: hex(cachePal.to),
       })
-      const act = await read($, activity)
-      const doing = act ? `${act.text} · ${secs(t - act.since)}` : undefined
+      const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
       const svg = rowSvg(row, usd(l?.costUsd), rate, verdictShort, Boolean(alert), doing)
-      const advLine = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
+      const advLine = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''} · /pulse compact`
       return (
         <Box flexDirection="column">
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
             <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
           </Box>
           {showAdvice && adv.level !== 'none' && (
-            <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" paddingX="xs">
-              <Svg source={adviceSvg(advLine, adv.level, ROW_W - 90)} alt={advLine} />
-              {!e.props.isWorking && (
-                <Button key="compact" dimColor onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
-                  <Text size="caption">compact ↵</Text>
-                </Button>
-              )}
+            <Box key="advice" flexDirection="row" paddingX="xs" justifyContent="center">
+              <Svg source={adviceSvg(clip(advLine, 112), adv.level, ROW_W)} alt={advLine} />
             </Box>
           )}
           {below}
@@ -728,7 +726,11 @@ export const register: Register = (on, options) => {
               <Text bold>{usd(l?.costUsd)}</Text>
               <Text dimColor>{costLine.slice(usd(l?.costUsd).length)}</Text>
             </Text>
-            <Text color={alert ? 'warning' : 'subtle'}>{verdictText}</Text>
+            {act ? (
+              <Text color="#7fe0cc" wrap="truncate-end">{`● ${doingText(act.text, secs(t - act.since), Math.max(18, Math.min(34, costLine.length + 8)))}`}</Text>
+            ) : (
+              <Text color={alert ? 'warning' : 'subtle'}>{verdictText}</Text>
+            )}
           </Box>
         </Box>
         {showAdvice && (
