@@ -53,6 +53,9 @@ export type AgentRow = {
   parent?: string
 }
 
+/** A compaction in flight: `queued` waits for the turn to end, `running` is summarizing. */
+export type Compacting = { since: number; phase: 'queued' | 'running' }
+
 /** The last compaction of the main conversation. */
 export type Compacted = { at: number; before?: number; after?: number; turnsAt: number }
 
@@ -74,6 +77,8 @@ declare module 'claude-code' {
       activity: Activity | null
       /** Subagents of this session, by id; finished ones linger a few seconds. */
       agents: Record<string, AgentRow>
+      /** A compaction asked for or under way: the band shows its progress instead of the advice. */
+      compacting: Compacting | null
     }
   }
 }

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, AgentRow, Cache, Compacted, Live, Sample, TurnRow, Vibe, Window } from '../types'
+import type { Activity, AgentRow, Cache, Compacted, Compacting, Live, Sample, TurnRow, Vibe, Window } from '../types'
 import {
   HOUR,
   MIN,
@@ -27,7 +27,7 @@ import {
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
 import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
-import { ROW_W, adviceSvg, agentsSvg, rowSvg } from './rings.ts'
+import { ROW_W, adviceSvg, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
 import type { AgentLine, RowGauge } from './rings.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
@@ -85,6 +85,9 @@ const compacted = atom({ plugin: 'aurora-pulse', key: 'compacted' } as const, nu
 const turnCount = atom({ plugin: 'aurora-pulse', key: 'turnCount' } as const, 0)
 const activity = atom({ plugin: 'aurora-pulse', key: 'activity' } as const, null as Activity | null)
 const agents = atom({ plugin: 'aurora-pulse', key: 'agents' } as const, {} as Record<string, AgentRow>)
+const compacting = atom({ plugin: 'aurora-pulse', key: 'compacting' } as const, null as Compacting | null)
+/** A compaction that never reported back is let go after this long. */
+const COMPACT_GIVE_UP = 10 * MIN
 
 /** How long a finished subagent stays listed. */
 const AGENT_LINGER = 8000
@@ -127,7 +130,9 @@ function ensureTick($: EngineInterface) {
     const t = await $.clock.now()
     await update($, now, () => t)
     const map = await read($, agents)
-    const moving = visibleAgents(map, t).length > 0
+    const cp = await read($, compacting)
+    if (cp && t - cp.since > COMPACT_GIVE_UP) await update($, compacting, () => null)
+    const moving = visibleAgents(map, t).length > 0 || (cp !== null && t - cp.since <= COMPACT_GIVE_UP)
     // Drop rows long finished so the map stays small.
     const old = Object.values(map).filter(a => a.endedAt !== undefined && t - a.endedAt > 60_000)
     if (old.length > 0) {
@@ -365,12 +370,21 @@ async function focusFor($: EngineInterface, extra: string): Promise<string> {
  */
 async function runCompact($: EngineInterface, extra = ''): Promise<string> {
   if (rt.isCompacting) return 'aurora-pulse: already compacting'
+  if (await read($, compacting).catch(() => null)) return ''
   try {
     const busy = rt.isWorking
-    void $.command.run({ command: 'compact', args: await focusFor($, extra) }).catch(err => {
+    const at = await $.clock.now()
+    await update($, compacting, () => ({ since: at, phase: busy ? 'queued' : 'running' }))
+    ensureTick($)
+    void $.command
+      .run({ command: 'compact', args: await focusFor($, extra) })
+      // Done or skipped: the card goes either way (session.compact clears it too when it ran).
+      .then(() => update($, compacting, () => null))
+      .catch(async err => {
+      await update($, compacting, () => null).catch(() => undefined)
       $.ui.toast(`aurora-pulse: compact failed: ${err instanceof Error ? err.message : String(err)}`)
     })
-    return busy ? 'aurora-pulse: compact queued — runs when this turn ends' : ''
+    return ''
   } catch {
     return directCompact($, extra)
   }
@@ -697,7 +711,19 @@ export const register: Register = (on, options) => {
 
   // Any compaction of the main conversation (/compact, auto, ours): the cached prefix is gone.
   on('session.compact', async ($, e, next) => {
-    const r = await next(e)
+    const isMain = e.agentId === undefined && e.trigger !== 'precompute'
+    if (isMain) {
+      // Any compaction of the conversation shows as under way: ours, a typed /compact, or auto.
+      const at = await $.clock.now().catch(() => 0)
+      await update($, compacting, c => ({ since: c?.since ?? at, phase: 'running' as const })).catch(() => undefined)
+      ensureTick($)
+    }
+    let r: Awaited<ReturnType<typeof next>>
+    try {
+      r = await next(e)
+    } finally {
+      if (isMain) await update($, compacting, () => null).catch(() => undefined)
+    }
     if (e.agentId !== undefined || e.trigger === 'precompute' || r.skip !== undefined) return r
     try {
       const at = await $.clock.now()
@@ -860,6 +886,8 @@ export const register: Register = (on, options) => {
     const adv = await adviceNow($, t)
     // Mid-turn the cache is hot and the work in flight: only an imminent auto-compact is worth a word.
     const showAdvice = adv.level !== 'none' && e.props.maxRows >= 4 && (!e.props.isWorking || adv.level === 'urgent')
+    const cp = await read($, compacting)
+    const cpElapsed = cp ? secs(t - cp.since) : ''
     const agentMap = await read($, agents)
     const shownAgents = visibleAgents(agentMap, t)
     const depthOf = (a: AgentRow) => {
@@ -936,7 +964,12 @@ export const register: Register = (on, options) => {
               />
             </Box>
           )}
-          {showAdvice && adv.level !== 'none' && (
+          {cp && (
+            <Box key="compacting" flexDirection="row" justifyContent="center" marginTop="sm" paddingX="xs">
+              <Svg source={compactingSvg(cp.phase, cpElapsed, ROW_W)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
+            </Box>
+          )}
+          {!cp && showAdvice && adv.level !== 'none' && (
             <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
               <Svg source={adviceSvg(clip(advLine, ADV_MAX), adv.level, ROW_W - 110)} alt={withSave} />
               <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
@@ -1014,7 +1047,12 @@ export const register: Register = (on, options) => {
             <Text dimColor wrap="truncate-end">{`⎿ ${clip(a.step, 34)} · ${a.tools} tools · ${a.elapsed}`}</Text>
           </Box>
         ))}
-        {showAdvice && (
+        {cp && (
+          <Box key="compacting" flexDirection="row" gap={1}>
+            <Text color="#7fd8c8">{cp.phase === 'running' ? `◐ compacting · ${cpElapsed}` : '◌ compact queued · starts when this turn ends'}</Text>
+          </Box>
+        )}
+        {!cp && showAdvice && (
           <Box key="advice" flexDirection="row" gap={1}>
             <Text color={advColor} wrap="truncate-end">{advText}</Text>
             <Button key="compact" label={e.props.isWorking ? 'compact after turn' : 'compact'} plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />

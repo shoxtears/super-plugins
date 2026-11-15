@@ -110,6 +110,34 @@ ${tail}
 </svg>`
 }
 
+/** The compaction under way: the advice card's place, with a turning arc, a sweeping sheen and the time. */
+export function compactingSvg(phase: 'queued' | 'running', elapsed: string, width: number): string {
+  const H = 30
+  const c = '#7fd8c8'
+  const head = phase === 'running' ? 'Compacting' : 'Compact queued'
+  const sub = phase === 'running' ? 'summarizing the conversation' : 'starts when this turn ends'
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${H}" width="${width}" height="${H}">
+<defs>
+  <linearGradient id="cpb" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${c}" stop-opacity=".16"/><stop offset="1" stop-color="${c}" stop-opacity=".05"/></linearGradient>
+  <linearGradient id="cps" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".5" stop-color="#fff" stop-opacity=".09"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+  <clipPath id="cpc"><rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8"/></clipPath>
+</defs>
+<rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="url(#cpb)"/>
+<g clip-path="url(#cpc)"><rect x="-160" y="0" width="160" height="${H}" fill="url(#cps)">${
+    phase === 'running' ? `<animate attributeName="x" from="-160" to="${width}" dur="1.8s" repeatCount="indefinite"/>` : ''
+  }</rect></g>
+<rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="none" stroke="${c}" stroke-opacity=".5"/>
+<g transform="translate(17 15)">
+  <circle r="6" fill="none" stroke="${c}" stroke-opacity=".22" stroke-width="2"/>
+  <path d="M0-6a6 6 0 0 1 6 6" fill="none" stroke="${c}" stroke-width="2" stroke-linecap="round">
+    <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="${phase === 'running' ? '0.9s' : '2.4s'}" repeatCount="indefinite"/>
+  </path>
+</g>
+<text x="32" y="19.5" ${FONT} font-size="12"><tspan font-weight="600" fill="${c}">${head}</tspan><tspan dx="8" fill="#c9d6dd">${sub}</tspan></text>
+<text x="${width - 12}" y="19.5" text-anchor="end" ${FONT} font-size="12" fill="${MUTED}">${esc(elapsed)}</text>
+</svg>`
+}
+
 /** The compaction advice as a small callout card: tinted, a breathing edge, an icon, a headline and the reason. */
 export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: number): string {
   const c = level === 'urgent' ? '#ff6b5e' : level === 'now' ? '#f2b34c' : '#7fd8c8'
