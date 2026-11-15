@@ -27,7 +27,7 @@ import {
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
 import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
-import { ROW_W, adviceSvg, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
+import { NARROW_W, ROW_W, adviceSvg, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
 import type { AgentLine, RowGauge } from './rings.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
@@ -267,7 +267,12 @@ const rt = {
   limitHit: undefined as { at: number; kind: string; r?: number } | undefined,
   /** The hour the profiles were last learned in: learning only moves on whole hours. */
   learnHour: -1,
+  /** The band's width as the surface last reported it, for /pulse stats. */
+  lastCols: 0,
 }
+
+/** Below this many columns the Desktop band stacks into two slim rows instead of shrinking one wide one. */
+const NARROW_COLS = 96
 
 /** Reads the auto-compact threshold: a local estimate, no API call. */
 async function readAutoCompact($: EngineInterface) {
@@ -457,6 +462,7 @@ async function statsText($: EngineInterface): Promise<string> {
     }
   }
   if (lines.length === 0) lines.push('No rate-limit reading yet (API key session, or no reply yet).')
+  if (rt.lastCols) lines.push(`layout: ${rt.lastCols} columns → ${rt.lastCols < NARROW_COLS ? 'narrow' : 'wide'}`)
   if (l) lines.push(`context: ${pctText(l.ctxPercent)} (${tok(l.ctxTokens)} / ${tok(l.ctxWindow)})`)
   const cs = cacheState(c.lastAt, rt.ttlMs, t)
   lines.push(`cache: ${cs.state}${cs.left ? `, ${dur(cs.left)} left` : ''}, hit ${pctText(hitRate(c.read, c.write, c.input))}`)
@@ -946,37 +952,46 @@ export const register: Register = (on, options) => {
       })
       const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
-      const svg = rowSvg(row, usd(l?.costUsd), rate, alert ? outText || dryAt : verdictShort, Boolean(alert), doing)
+      rt.lastCols = cols
+      const narrow = cols > 0 && cols < NARROW_COLS
+      const W = narrow ? NARROW_W : ROW_W
+      const verdictDesk = alert ? outText || dryAt : verdictShort
+      // Narrow: two cells and the money on top, two cells and the verdict below, both near 1:1.
+      const rows = narrow
+        ? [rowSvg(row.slice(0, 2), usd(l?.costUsd), rate, '', false, undefined, W), rowSvg(row.slice(2, 4), '', '', verdictDesk, Boolean(alert), doing, W)]
+        : [rowSvg(row, usd(l?.costUsd), rate, verdictDesk, Boolean(alert), doing)]
       // Whole phrases only: drop the savings before cutting a word.
       const ADV_MAX = 70
       const withSave = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
       const advLine = withSave.length <= ADV_MAX ? withSave : adv.why
       return (
         <Box flexDirection="column">
-          <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
-            <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
-          </Box>
+          {rows.map((src, i) => (
+            <Box key={`pulse-${i}`} flexDirection="row" justifyContent="center" paddingX="xs" marginTop={i > 0 ? 'xs' : undefined}>
+              <Svg source={src} alt={i === 0 ? `Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}` : verdictDesk} />
+            </Box>
+          ))}
           {agentLines.length > 0 && (
             <Box key="agents" flexDirection="row" justifyContent="center" paddingX="xs" marginTop="xs">
               <Svg
-                source={agentsSvg(agentLines, moreAgents)}
+                source={agentsSvg(agentLines, moreAgents, W)}
                 alt={`Subagents: ${agentLines.map(a => `${a.type} ${a.description}, ${a.step}`).join('; ')}`}
               />
             </Box>
           )}
           {cp && (
             <Box key="compacting" flexDirection="row" justifyContent="center" marginTop="sm" paddingX="xs">
-              <Svg source={compactingSvg(cp.phase, cpElapsed, ROW_W)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
+              <Svg source={compactingSvg(cp.phase, cpElapsed, W)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
             </Box>
           )}
           {!cp && showAdvice && adv.level !== 'none' && (
             <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
               {/* The card gives way to a narrow slot; the button keeps its full width. */}
               <Box key="card" flexGrow={1} flexShrink={1} minWidth={0}>
-                <Svg source={adviceSvg(clip(advLine, ADV_MAX), adv.level, ROW_W - 110)} alt={withSave} />
+                <Svg source={adviceSvg(narrow ? '' : clip(advLine, ADV_MAX), adv.level, W - 110)} alt={withSave} />
               </Box>
               <Box key="btn" flexShrink={0}>
-                <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+                <Button key="compact" variant={adv.level === 'urgent' ? 'primary' : 'secondary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
                   Compact
                 </Button>
               </Box>

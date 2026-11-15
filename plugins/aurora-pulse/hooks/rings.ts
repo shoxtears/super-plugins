@@ -7,6 +7,8 @@ const FONT = `font-family="-apple-system,BlinkMacSystemFont,'SF Pro Text',system
 
 export const ROW_W = 740
 export const ROW_H = 32
+/** The narrow layout: two cells and the money per row, drawn near 1:1 in a slim column. */
+export const NARROW_W = 402
 
 const CELL_W = 124
 const GAP = 22
@@ -51,16 +53,18 @@ function cell(g: RowGauge, x: number, i: number): string {
 ${tick}${mark}`
 }
 
-export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: string, warn: boolean, doing?: string): string {
-  const cells = gauges.slice(0, 4).map((g, i) => cell(g, i * (CELL_W + GAP), i)).join('')
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${ROW_W} ${ROW_H}" width="${ROW_W}" height="${ROW_H}">
+export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: string, warn: boolean, doing?: string, W = ROW_W): string {
+  const shown = gauges.slice(0, 4)
+  const cells = shown.map((g, i) => cell(g, i * (CELL_W + GAP), i)).join('')
+  const right = shown.length * (CELL_W + GAP) - 4
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${ROW_H}" width="${W}" height="${ROW_H}">
 ${cells}
-<defs><clipPath id="rc"><rect x="${4 * (CELL_W + GAP) - 4}" y="0" width="${ROW_W - 4 * (CELL_W + GAP) + 4}" height="${ROW_H}"/></clipPath></defs>
+<defs><clipPath id="rc"><rect x="${right}" y="0" width="${W - right}" height="${ROW_H}"/></clipPath></defs>
 <g clip-path="url(#rc)">
-<text x="${ROW_W}" y="14" text-anchor="end" ${FONT} font-size="13"><tspan font-weight="600" fill="${TEXT}">${esc(cost)}</tspan><tspan dx="6" font-size="11" fill="${MUTED}">${esc(rate)}</tspan></text>
+<text x="${W}" y="14" text-anchor="end" ${FONT} font-size="13"><tspan font-weight="600" fill="${TEXT}">${esc(cost)}</tspan><tspan dx="6" font-size="11" fill="${MUTED}">${esc(rate)}</tspan></text>
 ${doing
-  ? `<circle cx="${ROW_W - 4}" cy="24.5" r="3" fill="#2fe0c0"><animate attributeName="opacity" values="1;.25;1" dur="1.4s" repeatCount="indefinite"/></circle><text x="${ROW_W - 12}" y="28" text-anchor="end" ${FONT} font-size="11" fill="#9fdcd0">${esc(doing)}</text>`
-  : `<text x="${ROW_W}" y="28" text-anchor="end" ${FONT} font-size="11" fill="${warn ? '#e0a84a' : MUTED}">${esc(verdict)}</text>`}
+  ? `<circle cx="${W - 4}" cy="24.5" r="3" fill="#2fe0c0"><animate attributeName="opacity" values="1;.25;1" dur="1.4s" repeatCount="indefinite"/></circle><text x="${W - 12}" y="28" text-anchor="end" ${FONT} font-size="11" fill="#9fdcd0">${esc(doing)}</text>`
+  : `<text x="${W}" y="28" text-anchor="end" ${FONT} font-size="11" fill="${warn ? '#e0a84a' : MUTED}">${esc(verdict)}</text>`}
 </g>
 </svg>`
 }
@@ -78,7 +82,8 @@ export type AgentLine = {
 const cut = (t: string, n: number) => (t.length > n ? `${t.slice(0, n - 1)}…` : t)
 
 /** Running subagents, one line each, Claude Code style: a status dot on a thin rail, type, task, current step, tools and time. */
-export function agentsSvg(rows: AgentLine[], more: number): string {
+export function agentsSvg(rows: AgentLine[], more: number, W = ROW_W): string {
+  const slim = W < ROW_W
   const RH = 20
   const H = rows.length * RH + (more > 0 ? 16 : 0) + 4
   const lines = rows
@@ -96,14 +101,14 @@ export function agentsSvg(rows: AgentLine[], more: number): string {
               : `<rect x="${x - 15}" y="${cy - 3}" width="6" height="6" rx="1" fill="#6f8794"/>`
       const dim = r.status === 'running' ? '' : ' opacity=".55"'
       return `<g${dim}>${glyph}
-<text x="${x}" y="${y}" ${FONT} font-size="12" clip-path="url(#ag)"><tspan font-weight="600" fill="#7fd8c8">${esc(cut(r.type, 22))}</tspan><tspan dx="8" fill="${TEXT}">${esc(cut(r.description, 46))}</tspan><tspan dx="10" fill="${MUTED}">⎿ ${esc(cut(r.step, 44))}</tspan></text>
-<text x="${ROW_W}" y="${y}" text-anchor="end" ${FONT} font-size="11" fill="${MUTED}">${r.tools} ${r.tools === 1 ? 'tool' : 'tools'} · ${esc(r.elapsed)}</text></g>`
+<text x="${x}" y="${y}" ${FONT} font-size="12" clip-path="url(#ag)"><tspan font-weight="600" fill="#7fd8c8">${esc(cut(r.type, slim ? 14 : 22))}</tspan><tspan dx="8" fill="${TEXT}">${esc(cut(r.description, slim ? 26 : 46))}</tspan>${slim ? '' : `<tspan dx="10" fill="${MUTED}">⎿ ${esc(cut(r.step, 44))}</tspan>`}</text>
+<text x="${W}" y="${y}" text-anchor="end" ${FONT} font-size="11" fill="${MUTED}">${slim ? esc(r.elapsed) : `${r.tools} ${r.tools === 1 ? 'tool' : 'tools'} · ${esc(r.elapsed)}`}</text></g>`
     })
     .join('\n')
   const tail = more > 0 ? `<text x="20" y="${H - 4}" ${FONT} font-size="11" fill="${MUTED}">+${more} more</text>` : ''
   const railEnd = 4 + (rows.length - 1) * RH + 9
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${ROW_W} ${H}" width="${ROW_W}" height="${H}">
-<defs><clipPath id="ag"><rect x="0" y="0" width="${ROW_W - 110}" height="${H}"/></clipPath></defs>
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">
+<defs><clipPath id="ag"><rect x="0" y="0" width="${W - (slim ? 50 : 110)}" height="${H}"/></clipPath></defs>
 ${rows.length > 1 ? `<rect x="7.5" y="13" width="1" height="${railEnd - 13}" fill="#8fa7b3" opacity=".22"/>` : ''}
 ${lines}
 ${tail}
