@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, Cache, Compacted, Live, Sample, TurnRow, Vibe, Window } from '../types'
+import type { Activity, AgentRow, Cache, Compacted, Live, Sample, TurnRow, Vibe, Window } from '../types'
 import {
   HOUR,
   MIN,
@@ -27,8 +27,8 @@ import {
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
 import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
-import { ROW_W, adviceSvg, rowSvg } from './rings.ts'
-import type { RowGauge } from './rings.ts'
+import { ROW_W, adviceSvg, agentsSvg, rowSvg } from './rings.ts'
+import type { AgentLine, RowGauge } from './rings.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
 const secs = (ms: number) => {
@@ -84,6 +84,65 @@ const vibe = atom({ plugin: 'aurora-pulse', key: 'vibe' } as const, {} as Vibe)
 const compacted = atom({ plugin: 'aurora-pulse', key: 'compacted' } as const, null as Compacted | null)
 const turnCount = atom({ plugin: 'aurora-pulse', key: 'turnCount' } as const, 0)
 const activity = atom({ plugin: 'aurora-pulse', key: 'activity' } as const, null as Activity | null)
+const agents = atom({ plugin: 'aurora-pulse', key: 'agents' } as const, {} as Record<string, AgentRow>)
+
+/** How long a finished subagent stays listed. */
+const AGENT_LINGER = 8000
+const MAX_AGENTS = 4
+
+/** The type as a short label: a plugin's prefix dropped, the generic one called 'agent'. */
+const agentLabel = (type: string) => {
+  const t = type.includes(':') ? type.split(':').pop()! : type
+  return t === 'general-purpose' ? 'agent' : t
+}
+
+/** Subagents worth showing now: running ones first (oldest first), then the just-finished. */
+function visibleAgents(map: Record<string, AgentRow>, t: number): AgentRow[] {
+  const live = Object.values(map).filter(a => a.status === 'running' || (a.endedAt !== undefined && t - a.endedAt < AGENT_LINGER))
+  return live.sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1) || a.since - b.since)
+}
+
+/** Updates one subagent's row, creating it from the engine's agent list when it was not seen spawning. Never throws. */
+async function touchAgent($: EngineInterface, id: string, fn: (a: AgentRow) => AgentRow) {
+  try {
+    const map = await read($, agents)
+    let row = map[id]
+    if (!row) {
+      const at = await $.clock.now()
+      const info = (await $.agent.list().catch(() => [])).find(x => x.id === id)
+      row = { id, type: info?.type ?? 'agent', description: info?.description ?? '', since: at, step: 'starting', tools: 0, status: 'running', parent: info?.parentId }
+    }
+    const next = fn(row)
+    await update($, agents, m => ({ ...m, [id]: next }))
+    if (next.status === 'running') ensureTick($)
+  } catch {
+    // The list is decoration: a failed write leaves the call alone.
+  }
+}
+
+/** A once-a-second clock while anything moves (the main turn or a subagent); it stops itself when all is still. */
+function ensureTick($: EngineInterface) {
+  if (rt.secTick) return
+  rt.secTick = $.clock.every(1000, async () => {
+    const t = await $.clock.now()
+    await update($, now, () => t)
+    const map = await read($, agents)
+    const moving = visibleAgents(map, t).length > 0
+    // Drop rows long finished so the map stays small.
+    const old = Object.values(map).filter(a => a.endedAt !== undefined && t - a.endedAt > 60_000)
+    if (old.length > 0) {
+      await update($, agents, m => {
+        const out = { ...m }
+        for (const a of old) delete out[a.id]
+        return out
+      })
+    }
+    if (!rt.isWorking && !moving) {
+      rt.secTick?.cancel()
+      rt.secTick = undefined
+    }
+  })
+}
 
 type Alerts = Record<string, { r?: number; step: number; short?: boolean }>
 
@@ -154,6 +213,15 @@ function forecastAll(l: Live | null, hist: Record<string, Sample[]>, t: number):
 /** The value a window shows: the reading, or 100% once it is used up. */
 const shownPct = (x: { w: Window; f: Forecast }) => (x.f.out ? 100 : x.w.percentUsed)
 const shownText = (x: { w: Window; f: Forecast }) => (x.f.out === 'hit' ? '100%' : x.f.out === 'likely' ? '~100%' : pctText(x.w.percentUsed))
+
+/**
+ * A window close enough to running out that a smaller context matters: used up, or past 60%
+ * with the run-out under two hours away. An early-window forecast alone is too noisy to nag on.
+ */
+function limitTight(x: WinCast | undefined): boolean {
+  if (!x) return false
+  return x.f.out !== undefined || (x.w.percentUsed >= 60 && (x.f.emptyIn ?? Infinity) < 2 * HOUR)
+}
 
 /** ctx as a share of where auto-compaction fires, when it is on; else of the window. */
 function ctxLoad(l: Live | null): number | undefined {
@@ -266,7 +334,7 @@ async function adviceNow($: EngineInterface, t: number): Promise<CompactAdvice> 
     ctxPct,
     ctxTokens: l?.ctxTokens,
     cache: cacheState(c.lastAt, rt.ttlMs, t),
-    isShort: shortest(l, hist, t) !== undefined,
+    isShort: limitTight(shortest(l, hist, t)),
     turnsSince: n - (done?.turnsAt ?? 0),
     autoAt: rt.autoAt,
   })
@@ -425,6 +493,21 @@ export const register: Register = (on, options) => {
     rt.tick = $.clock.every(20_000, async () => {
       const at = await $.clock.now()
       await update($, now, () => at)
+      // A subagent whose end we missed: the engine's list says it is no longer running.
+      const map = await read($, agents)
+      const running = Object.values(map).filter(a => a.status === 'running')
+      if (running.length > 0) {
+        const list = await $.agent.list().catch(() => undefined)
+        if (list) {
+          for (const a of running) {
+            const info = list.find(x => x.id === a.id)
+            if (!info || ['completed', 'failed', 'killed'].includes(info.status)) {
+              const status: AgentRow['status'] = info?.status === 'failed' ? 'failed' : info?.status === 'killed' ? 'stopped' : 'done'
+              await touchAgent($, a.id, x => ({ ...x, status, endedAt: at }))
+            }
+          }
+        }
+      }
       if (rt.isWorking || rt.isCompacting) return
       const c = await read($, cache)
       const cs = cacheState(c.lastAt, ttlMs, at)
@@ -478,18 +561,19 @@ export const register: Register = (on, options) => {
       .then(at => update($, activity, () => ({ text: 'thinking', since: at })))
       .catch(() => undefined)
     // Tick once a second while working so the elapsed time counts up.
-    rt.secTick?.cancel()
-    rt.secTick = $.clock.every(1000, async () => {
-      const t = await $.clock.now()
-      await update($, now, () => t)
-    })
+    ensureTick($)
     return next(e)
   })
 
   // whats-agent-doing: name the current step. Never lets its own bookkeeping fail the call.
   on('tool.call', async ($, e, next) => {
     const a = e as unknown as Record<string, unknown>
-    if (a.agentId !== undefined || !rt.isWorking) return next(e)
+    if (typeof a.agentId === 'string') {
+      const step = describeCall(String(e.tool), a)
+      await touchAgent($, a.agentId, x => ({ ...x, step, tools: x.tools + 1, status: 'running', endedAt: undefined }))
+      return next(e)
+    }
+    if (!rt.isWorking) return next(e)
     const mark = (text: string) =>
       $.clock
         .now()
@@ -503,10 +587,13 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
-    if (e.agentId !== undefined) return result
+    if (e.agentId !== undefined) {
+      const at = await $.clock.now().catch(() => 0)
+      const status: AgentRow['status'] = e.isAborted ? 'stopped' : e.reason === 'error' ? 'failed' : 'done'
+      await touchAgent($, e.agentId, x => ({ ...x, status, endedAt: at, step: status === 'done' ? 'done' : status }))
+      return result
+    }
     rt.isWorking = false
-    rt.secTick?.cancel()
-    rt.secTick = undefined
     await update($, activity, () => null).catch(() => undefined)
     if (rt.compactQueued) {
       rt.compactQueued = false
@@ -558,6 +645,29 @@ export const register: Register = (on, options) => {
     }
     await update($, now, () => at)
     return result
+  })
+
+  // A subagent starts: list it with its task before its first tool call.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    const id = r.agentId
+    if (id) {
+      await touchAgent($, id, x => ({ ...x, type: e.subagentType, description: e.description, parent: e.parentAgentId }))
+    }
+    return r
+  })
+
+  // A teammate or background agent woken by a message runs again.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) {
+      const id = e.agentId
+      const at = await $.clock.now().catch(() => 0)
+      const map = await read($, agents).catch(() => ({}) as Record<string, AgentRow>)
+      if (map[id]?.status !== 'running') {
+        await touchAgent($, id, x => ({ ...x, status: 'running', endedAt: undefined, since: x.status === 'running' ? x.since : at, step: 'thinking' }))
+      }
+    }
+    return next(e)
   })
 
   // Each request of the main loop names its model and effort: the chip follows /model and /effort.
@@ -735,7 +845,25 @@ export const register: Register = (on, options) => {
     }
 
     const adv = await adviceNow($, t)
-    const showAdvice = adv.level !== 'none' && e.props.maxRows >= 4
+    // Mid-turn the cache is hot and the work in flight: only an imminent auto-compact is worth a word.
+    const showAdvice = adv.level !== 'none' && e.props.maxRows >= 4 && (!e.props.isWorking || adv.level === 'urgent')
+    const agentMap = await read($, agents)
+    const shownAgents = visibleAgents(agentMap, t)
+    const depthOf = (a: AgentRow) => {
+      let d = 0
+      for (let p = a.parent; p && agentMap[p] && d < 3; p = agentMap[p]!.parent) d++
+      return d
+    }
+    const agentLines: AgentLine[] = shownAgents.slice(0, MAX_AGENTS).map(a => ({
+      type: agentLabel(a.type),
+      description: a.description,
+      step: a.step,
+      tools: a.tools,
+      elapsed: secs((a.endedAt ?? t) - a.since),
+      status: a.status,
+      depth: depthOf(a),
+    }))
+    const moreAgents = Math.max(0, shownAgents.length - MAX_AGENTS)
     const advColor = adv.level === 'urgent' ? 'error' : adv.level === 'now' ? 'warning' : 'subtle'
     const advText = `⇣ ${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
 
@@ -784,14 +912,20 @@ export const register: Register = (on, options) => {
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
             <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
           </Box>
+          {agentLines.length > 0 && (
+            <Box key="agents" flexDirection="row" justifyContent="center" paddingX="xs" marginTop="xs">
+              <Svg
+                source={agentsSvg(agentLines, moreAgents)}
+                alt={`Subagents: ${agentLines.map(a => `${a.type} ${a.description}, ${a.step}`).join('; ')}`}
+              />
+            </Box>
+          )}
           {showAdvice && adv.level !== 'none' && (
             <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
               <Svg source={adviceSvg(clip(advLine, 78), adv.level, ROW_W - 110)} alt={advLine} />
-              {!e.props.isWorking && (
-                <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
-                  Compact
-                </Button>
-              )}
+              <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+                {e.props.isWorking ? 'Compact after turn' : 'Compact'}
+              </Button>
             </Box>
           )}
           {below}
@@ -853,10 +987,21 @@ export const register: Register = (on, options) => {
             )}
           </Box>
         </Box>
+        {agentLines.slice(0, Math.max(0, e.props.maxRows - 2 - (showAdvice ? 1 : 0))).map((a, i) => (
+          <Box key={`ag-${i}`} flexDirection="row" gap={1}>
+            <Text>{'  '.repeat(a.depth)}</Text>
+            <Text color={a.status === 'running' ? '#2fe0c0' : a.status === 'done' ? '#5fd38a' : a.status === 'failed' ? 'error' : 'subtle'}>
+              {a.status === 'running' ? '●' : a.status === 'done' ? '✓' : a.status === 'failed' ? '✕' : '■'}
+            </Text>
+            <Text bold color="#7fd8c8">{a.type}</Text>
+            <Text wrap="truncate-end">{clip(a.description, 40)}</Text>
+            <Text dimColor wrap="truncate-end">{`⎿ ${clip(a.step, 34)} · ${a.tools} tools · ${a.elapsed}`}</Text>
+          </Box>
+        ))}
         {showAdvice && (
           <Box key="advice" flexDirection="row" gap={1}>
             <Text color={advColor} wrap="truncate-end">{advText}</Text>
-            {!e.props.isWorking && <Button key="compact" label="compact" plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />}
+            <Button key="compact" label={e.props.isWorking ? 'compact after turn' : 'compact'} plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />
           </Box>
         )}
         {below}

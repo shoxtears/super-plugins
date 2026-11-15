@@ -65,6 +65,51 @@ ${doing
 </svg>`
 }
 
+export type AgentLine = {
+  type: string
+  description: string
+  step: string
+  tools: number
+  elapsed: string
+  status: 'running' | 'done' | 'failed' | 'stopped'
+  depth: number
+}
+
+const cut = (t: string, n: number) => (t.length > n ? `${t.slice(0, n - 1)}…` : t)
+
+/** Running subagents, one line each, Claude Code style: a status dot on a thin rail, type, task, current step, tools and time. */
+export function agentsSvg(rows: AgentLine[], more: number): string {
+  const RH = 20
+  const H = rows.length * RH + (more > 0 ? 16 : 0) + 4
+  const lines = rows
+    .map((r, i) => {
+      const y = 4 + i * RH + 13
+      const x = 20 + r.depth * 14
+      const cy = y - 4
+      const glyph =
+        r.status === 'running'
+          ? `<circle cx="${x - 12}" cy="${cy}" r="3.2" fill="#2fe0c0"><animate attributeName="opacity" values="1;.3;1" dur="1.4s" begin="${(i * 0.23).toFixed(2)}s" repeatCount="indefinite"/></circle>`
+          : r.status === 'done'
+            ? `<path d="M${x - 15.5} ${cy}l2.4 2.4 4.6-5" fill="none" stroke="#5fd38a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
+            : r.status === 'failed'
+              ? `<path d="M${x - 15} ${cy - 3}l6 6M${x - 9} ${cy - 3}l-6 6" stroke="#ff6b5e" stroke-width="1.6" stroke-linecap="round"/>`
+              : `<rect x="${x - 15}" y="${cy - 3}" width="6" height="6" rx="1" fill="#6f8794"/>`
+      const dim = r.status === 'running' ? '' : ' opacity=".55"'
+      return `<g${dim}>${glyph}
+<text x="${x}" y="${y}" ${FONT} font-size="12" clip-path="url(#ag)"><tspan font-weight="600" fill="#7fd8c8">${esc(cut(r.type, 22))}</tspan><tspan dx="8" fill="${TEXT}">${esc(cut(r.description, 46))}</tspan><tspan dx="10" fill="${MUTED}">⎿ ${esc(cut(r.step, 44))}</tspan></text>
+<text x="${ROW_W}" y="${y}" text-anchor="end" ${FONT} font-size="11" fill="${MUTED}">${r.tools} ${r.tools === 1 ? 'tool' : 'tools'} · ${esc(r.elapsed)}</text></g>`
+    })
+    .join('\n')
+  const tail = more > 0 ? `<text x="20" y="${H - 4}" ${FONT} font-size="11" fill="${MUTED}">+${more} more</text>` : ''
+  const railEnd = 4 + (rows.length - 1) * RH + 9
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${ROW_W} ${H}" width="${ROW_W}" height="${H}">
+<defs><clipPath id="ag"><rect x="0" y="0" width="${ROW_W - 110}" height="${H}"/></clipPath></defs>
+${rows.length > 1 ? `<rect x="7.5" y="13" width="1" height="${railEnd - 13}" fill="#8fa7b3" opacity=".22"/>` : ''}
+${lines}
+${tail}
+</svg>`
+}
+
 /** The compaction advice as a small callout card: tinted, a breathing edge, an icon, a headline and the reason. */
 export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: number): string {
   const c = level === 'urgent' ? '#ff6b5e' : level === 'now' ? '#f2b34c' : '#7fd8c8'

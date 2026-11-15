@@ -40,6 +40,19 @@ export type Cache = {
 /** What the main loop is doing right now, and since when (ms). */
 export type Activity = { text: string; since: number }
 
+/** A subagent the band lists: what it is, what it is doing, how far along. */
+export type AgentRow = {
+  id: string
+  type: string
+  description: string
+  since: number
+  step: string
+  tools: number
+  status: 'running' | 'done' | 'failed' | 'stopped'
+  endedAt?: number
+  parent?: string
+}
+
 /** The last compaction of the main conversation. */
 export type Compacted = { at: number; before?: number; after?: number; turnsAt: number }
 
@@ -59,6 +72,8 @@ declare module 'claude-code' {
       /** Main-loop turns finished this session. */
       turnCount: number
       activity: Activity | null
+      /** Subagents of this session, by id; finished ones linger a few seconds. */
+      agents: Record<string, AgentRow>
     }
   }
 }
