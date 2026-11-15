@@ -663,15 +663,20 @@ export const register: Register = (on, options) => {
       const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
       const svg = rowSvg(row, usd(l?.costUsd), rate, verdictShort, Boolean(alert), doing)
-      const advLine = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''} · /pulse compact`
+      const advLine = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
       return (
         <Box flexDirection="column">
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
             <Svg source={svg} alt={`Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}`} />
           </Box>
           {showAdvice && adv.level !== 'none' && (
-            <Box key="advice" flexDirection="row" paddingX="xs" justifyContent="center">
-              <Svg source={adviceSvg(clip(advLine, 112), adv.level, ROW_W)} alt={advLine} />
+            <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
+              <Svg source={adviceSvg(clip(advLine, 96), adv.level, ROW_W - 120)} alt={advLine} />
+              {!e.props.isWorking && (
+                <Button key="compact" variant="secondary" onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+                  Compact
+                </Button>
+              )}
             </Box>
           )}
           {below}
