@@ -62,12 +62,23 @@ ${doing
 </svg>`
 }
 
-/** The compaction advice as one line in the row's own type, so it sits flush under the gauges. */
+/** The compaction advice as a small callout card: tinted, a breathing edge, an icon, a headline and the reason. */
 export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: number): string {
-  const color = level === 'urgent' ? '#e5675a' : level === 'now' ? '#e0a84a' : '#7f97a3'
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} 18" width="${width}" height="18">
-<circle cx="4" cy="9" r="3" fill="${color}" opacity=".9"/>
-<defs><clipPath id="ac"><rect x="0" y="0" width="${width}" height="18"/></clipPath></defs>
-<text x="13" y="13" ${FONT} font-size="11.5" fill="${color}" clip-path="url(#ac)">${esc(text)}</text>
+  const c = level === 'urgent' ? '#ff6b5e' : level === 'now' ? '#f2b34c' : '#7fd8c8'
+  const head = level === 'urgent' ? 'Compact now' : level === 'now' ? 'Good moment to compact' : 'Compact soon'
+  const H = 30
+  const breathe = level === 'tip' ? '' : `<style>.edge { animation: br 2.6s ease-in-out infinite; } @keyframes br { 50% { stroke-opacity: .25 } }</style>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${H}" width="${width}" height="${H}">
+${breathe}
+<defs>
+  <linearGradient id="adv" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${c}" stop-opacity=".2"/><stop offset="1" stop-color="${c}" stop-opacity=".04"/></linearGradient>
+  <clipPath id="ac"><rect x="0" y="0" width="${width - 10}" height="${H}"/></clipPath>
+</defs>
+<rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="url(#adv)"/>
+<rect class="edge" x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="none" stroke="${c}" stroke-opacity=".55"/>
+<g transform="translate(10 8)" fill="none" stroke="${c}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M1 3h12M1 11h12"/><path d="M7 0v4.5M5 2.5l2 2 2-2"/><path d="M7 14V9.5M5 11.5l2-2 2 2"/>
+</g>
+<text x="32" y="19.5" ${FONT} font-size="12" clip-path="url(#ac)"><tspan font-weight="600" fill="${c}">${esc(head)}</tspan><tspan dx="8" fill="#c9d6dd">${esc(text)}</tspan></text>
 </svg>`
 }
