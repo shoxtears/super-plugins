@@ -272,8 +272,8 @@ const rt = {
 }
 
 /** Below this many columns the Desktop band stacks into two slim rows instead of shrinking one wide one. */
-// Off until calibrated: Desktop reports far fewer columns than the terminal does for the same width.
-const NARROW_COLS = 0
+// Desktop reports ~85 columns at full width and ~37-44 with the terminal pane open.
+const NARROW_COLS = 60
 
 /** Reads the auto-compact threshold: a local estimate, no API call. */
 async function readAutoCompact($: EngineInterface) {
