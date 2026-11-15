@@ -11,6 +11,8 @@ export type Live = {
   ctxPercent?: number
   costUsd?: number
   startedAt: number
+  /** When the rate-limit figures were last reported by an API reply. */
+  measuredAt?: number
 }
 
 export type TurnRow = {

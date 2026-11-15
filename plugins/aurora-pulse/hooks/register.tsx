@@ -11,11 +11,13 @@ import {
   compactAdvice,
   crossed,
   dur,
+  exhausted,
   foldPeaks,
   forecast,
   hitRate,
   learn,
   pastStats,
+  sameReset,
   label,
   level,
   pctText,
@@ -111,6 +113,8 @@ function toLive(u: {
 
 /** The forecast's verdict as one short phrase. */
 function verdict(f: Forecast): { text: string; lvl: Level } {
+  if (f.out === 'hit') return { text: `limit hit — resets in ${dur(f.resetIn)}`, lvl: 'bad' }
+  if (f.out === 'likely') return { text: `likely used up (last reading ${dur(f.staleFor)} ago) — resets in ${dur(f.resetIn)}`, lvl: 'bad' }
   if (f.emptyIn === undefined) {
     if (f.ratePerHour === undefined) return { text: 'no trend yet', lvl: 'ok' }
     return { text: 'flat', lvl: 'ok' }
@@ -122,8 +126,39 @@ function verdict(f: Forecast): { text: string; lvl: Level } {
 
 /** The window that runs out soonest before its reset, if any. */
 function shortest(l: Live | null, hist: Record<string, Sample[]>, t: number) {
-  const all = (l?.windows ?? []).map(w => ({ label: label(w.kind), f: forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind]) }))
-  return all.filter(x => x.f.isShort).sort((a, b) => (a.f.emptyIn ?? 0) - (b.f.emptyIn ?? 0))[0]
+  return forecastAll(l, hist, t)
+    .filter(x => x.f.isShort)
+    .sort((a, b) => (a.f.emptyIn ?? 0) - (b.f.emptyIn ?? 0))[0]
+}
+
+type WinCast = { w: Window; label: string; f: Forecast }
+let castMemo: { l: Live | null; hist: Record<string, Sample[]>; t: number; hit: unknown; out: WinCast[] } | undefined
+
+/** Every window's forecast for this moment, worked out once per (readings, history, time). */
+function forecastAll(l: Live | null, hist: Record<string, Sample[]>, t: number): WinCast[] {
+  const m = castMemo
+  if (m && m.l === l && m.hist === hist && m.t === t && m.hit === rt.limitHit) return m.out
+  const out = (l?.windows ?? []).map(w => ({
+    w,
+    label: label(w.kind),
+    f: forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind], l?.measuredAt),
+  }))
+  const hit = rt.limitHit
+  if (hit) {
+    for (const x of out) if (x.w.kind === hit.kind && sameReset(resetMs(x.w), hit.r)) x.f = exhausted(x.f)
+  }
+  castMemo = { l, hist, t, hit, out }
+  return out
+}
+
+/** The value a window shows: the reading, or 100% once it is used up. */
+const shownPct = (x: { w: Window; f: Forecast }) => (x.f.out ? 100 : x.w.percentUsed)
+const shownText = (x: { w: Window; f: Forecast }) => (x.f.out === 'hit' ? '100%' : x.f.out === 'likely' ? '~100%' : pctText(x.w.percentUsed))
+
+/** ctx as a share of where auto-compaction fires, when it is on; else of the window. */
+function ctxLoad(l: Live | null): number | undefined {
+  if (rt.autoAt && l?.ctxTokens !== undefined) return (l.ctxTokens / rt.autoAt) * 100
+  return l?.ctxPercent ?? (l?.ctxTokens !== undefined && l.ctxWindow ? (l.ctxTokens / l.ctxWindow) * 100 : undefined)
 }
 
 /** The module's own runtime values: start over on a reload, which is fine for all of them. */
@@ -155,6 +190,10 @@ const rt = {
   /** Where auto-compaction fires, in tokens; undefined when it is off or not read yet. */
   autoAt: undefined as number | undefined,
   autoOn: undefined as boolean | undefined,
+  /** A request the API refused at the limit: the window that ran out, until it resets. */
+  limitHit: undefined as { at: number; kind: string; r?: number } | undefined,
+  /** The hour the profiles were last learned in: learning only moves on whole hours. */
+  learnHour: -1,
 }
 
 /** Reads the auto-compact threshold: a local estimate, no API call. */
@@ -184,6 +223,7 @@ async function record($: EngineInterface, l: Live, at: number) {
   if (l.windows.length === 0) return
   const stored = ((await $.store.get('history')) ?? {}) as Record<string, Sample[]>
   const alerts = ((await $.store.get('alerts')) ?? {}) as Alerts
+  const alertsBefore = JSON.stringify(alerts)
   for (const w of l.windows) {
     const r = resetMs(w)
     stored[w.kind] = addSample(stored[w.kind] ?? [], { t: at, p: w.percentUsed, r })
@@ -205,8 +245,12 @@ async function record($: EngineInterface, l: Live, at: number) {
     alerts[w.kind] = a
   }
   await $.store.set('history', stored)
-  await $.store.set('alerts', alerts)
-  await learnAll($, stored, at)
+  if (JSON.stringify(alerts) !== alertsBefore) await $.store.set('alerts', alerts)
+  const hour = Math.floor(at / HOUR)
+  if (hour !== rt.learnHour) {
+    rt.learnHour = hour
+    await learnAll($, stored, at)
+  }
   await update($, history, () => stored)
 }
 
@@ -224,6 +268,7 @@ async function adviceNow($: EngineInterface, t: number): Promise<CompactAdvice> 
     cache: cacheState(c.lastAt, rt.ttlMs, t),
     isShort: shortest(l, hist, t) !== undefined,
     turnsSince: n - (done?.turnsAt ?? 0),
+    autoAt: rt.autoAt,
   })
 }
 
@@ -268,6 +313,24 @@ async function runCompact($: EngineInterface, extra = ''): Promise<string> {
   }
 }
 
+/** Runs a queued compaction once the turn has let go: retried a few times while the engine still holds it. */
+function drainQueue($: EngineInterface, attempt = 0) {
+  const waits = [500, 2000, 6000]
+  void $.clock.after(waits[attempt] ?? 6000, async () => {
+    if (rt.isWorking) {
+      rt.compactQueued = true // a new turn began: the next turn end tries again
+      return
+    }
+    const m = await runCompact($)
+    if (rt.compactQueued && attempt < waits.length - 1) {
+      rt.compactQueued = false
+      drainQueue($, attempt + 1)
+      return
+    }
+    if (m) $.ui.toast(m)
+  })
+}
+
 /** Cost per hour: what the last hour of turns cost; a younger session's own average. */
 function costPerHour(l: Live | null, rows: TurnRow[], t: number): number | undefined {
   if (l?.costUsd === undefined) return undefined
@@ -282,8 +345,7 @@ async function statsText($: EngineInterface): Promise<string> {
   const c = await read($, cache)
   const t = await $.clock.now()
   const lines: string[] = []
-  for (const w of l?.windows ?? []) {
-    const f = forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind])
+  for (const { w, f } of forecastAll(l, hist, t)) {
     lines.push(
       `${label(w.kind)}: ${pctText(w.percentUsed)} used, resets in ${dur(f.resetIn)}` +
         (f.pace !== undefined ? `, pace ${f.pace.toFixed(1)}x` : '') +
@@ -306,8 +368,7 @@ async function statsText($: EngineInterface): Promise<string> {
   lines.push(`cache: ${cs.state}${cs.left ? `, ${dur(cs.left)} left` : ''}, hit ${pctText(hitRate(c.read, c.write, c.input))}`)
   const perHour = costPerHour(l, await read($, turns), t)
   if (l?.costUsd !== undefined) lines.push(`cost: ${usd(l.costUsd)} this session${perHour !== undefined ? `, ${usd(perHour)}/h lately` : ''}`)
-  for (const w of l?.windows ?? []) {
-    const f = forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind])
+  for (const { w, f } of forecastAll(l, hist, t)) {
     if (f.activeRate !== undefined) {
       lines.push(`${label(w.kind)} burn: ${f.activeRate.toFixed(1)}%/h while working, working ${Math.round((f.duty ?? 0) * 100)}% of the time`)
     }
@@ -347,7 +408,9 @@ export const register: Register = (on, options) => {
     await learnAll($, stored, t)
     const u = await $.session.usage().catch(() => undefined)
     if (u) {
-      const l = toLive(u, t)
+      // The last stored reading is the best guess at when these figures were reported.
+      const lastT = Math.max(0, ...Object.values(stored).map(list => list[list.length - 1]?.t ?? 0))
+      const l = { ...toLive(u, t), measuredAt: lastT > 0 ? lastT : undefined }
       await update($, live, () => l)
       rt.lastCost = l.costUsd
       rt.lastFive = fiveOf(l)
@@ -373,7 +436,7 @@ export const register: Register = (on, options) => {
       }
       // Each moment worth compacting is told once: a level change, or another 20% of context.
       const l = await read($, live)
-      const told = `${adv.level}:${Math.floor((l?.ctxPercent ?? 0) / 20)}`
+      const told = `${adv.level}:${Math.floor((ctxLoad(l) ?? 0) / 20)}`
       if ((adv.level === 'now' || adv.level === 'urgent') && rt.adviceToldFor !== told) {
         rt.adviceToldFor = told
         $.ui.toast(`aurora-pulse: ${adv.why} · /pulse compact`, { timeoutMs: 12000 })
@@ -400,9 +463,10 @@ export const register: Register = (on, options) => {
   on('session.measure', async ($, e, next) => {
     const at = await $.clock.now()
     const prev = await read($, live)
-    const l = toLive(e, prev?.startedAt ?? at)
+    const l = { ...toLive(e, prev?.startedAt ?? at), measuredAt: e.rateLimits.length > 0 ? at : prev?.measuredAt }
     await update($, live, () => l)
     await update($, now, () => at)
+    if (prev && prev.ctxWindow !== l.ctxWindow) void readAutoCompact($)
     if (e.changed.includes('rateLimits')) await record($, l, at)
     return next(e)
   })
@@ -446,13 +510,25 @@ export const register: Register = (on, options) => {
     await update($, activity, () => null).catch(() => undefined)
     if (rt.compactQueued) {
       rt.compactQueued = false
-      void $.clock.after(300, () => runCompact($).then(m => m && $.ui.toast(m)))
+      drainQueue($)
     }
     const at = await $.clock.now()
     const u = e.usage
-    const l = toLive(await $.session.usage(), at)
     const prev = await read($, live)
-    await update($, live, () => ({ ...l, startedAt: prev?.startedAt ?? l.startedAt }))
+    const fresh = await $.session.usage().catch(() => undefined)
+    if (!fresh && !prev) return result
+    const l: Live = fresh ? { ...toLive(fresh, at), startedAt: prev?.startedAt ?? fresh.startedAt, measuredAt: prev?.measuredAt } : prev!
+    if (fresh) await update($, live, () => l)
+    // A turn the API ended with an error while a window sat at the edge: the limit refused it.
+    // The error names no window, so the fullest one at 95%+ is taken as the one that ran out.
+    if (e.reason === 'error') {
+      const top = [...l.windows].sort((a, b) => b.percentUsed - a.percentUsed)[0]
+      if (top && top.percentUsed >= 95 && !(rt.limitHit?.kind === top.kind && sameReset(rt.limitHit.r, resetMs(top)))) {
+        rt.limitHit = { at, kind: top.kind, r: resetMs(top) }
+        const r = resetMs(top)
+        $.ui.toast(`aurora-pulse: ${label(top.kind)} limit reached${r !== undefined ? ` — resets ${clockAt(r, at)}` : ''}`, { timeoutMs: 10000 })
+      }
+    }
     await update($, turnCount, n => n + 1)
     if (u) {
       await update($, cache, c => ({
@@ -491,6 +567,7 @@ export const register: Register = (on, options) => {
       if (v.model !== e.model || v.effort !== e.effort) {
         await update($, vibe, () => ({ model: e.model, effort: e.effort }))
         await $.store.set('vibe', { model: e.model, effort: e.effort })
+        if (v.model !== undefined && v.model !== e.model) void readAutoCompact($)
       }
     }
     return yield* next(e)
@@ -563,7 +640,7 @@ export const register: Register = (on, options) => {
     rt.bandId = e.requestId
 
     // The card: two rows, three columns split by thin rules. Limits ┊ ctx and cache ┊ session.
-    const limits = (l?.windows ?? []).slice(0, 2).map(w => ({ w, f: forecast(w, hist[w.kind] ?? [], t, rt.profiles[w.kind]) }))
+    const limits = forecastAll(l, hist, t).slice(0, 2)
     const alert = shortest(l, hist, t)
     const perHour = costPerHour(l, await read($, turns), t)
 
@@ -578,15 +655,19 @@ export const register: Register = (on, options) => {
     const pastBits = [p7.lastPeak !== undefined && `7d ${pctText(p7.lastPeak)}`, p5.avg !== undefined && `5h ⌀${pctText(p5.avg)}`].filter(
       (x): x is string => typeof x === 'string',
     )
+    const resetAt = alert?.f.resetIn !== undefined ? ` · ↻${clockAt(t + alert.f.resetIn, t)}` : ''
+    const outText = alert?.f.out === 'hit' ? `⚠ ${alert.label} limit hit${resetAt}` : alert?.f.out === 'likely' ? `⚠ ${alert.label} likely out${resetAt}` : ''
+    // A clock time, not a countdown: it reads as past once the moment has gone by.
+    const dryAt = alert ? `⚠ ${alert.label} dry ~${clockAt(t + (alert.f.emptyIn ?? 0), t)}` : ''
     const verdictLong = alert
-      ? `⚠ ${alert.label} dry ${clockAt(t + (alert.f.emptyIn ?? 0), t)}`
+      ? outText || dryAt
       : tight
         ? `nonstop: ${label(tight.w.kind)} dry ${dur(tight.f.nonstopIn)}`
         : pastBits.length > 0
           ? `prev ${pastBits.join(' · ')}`
           : 'learning your usage…'
     const verdictShort = alert
-      ? `⚠ ${alert.label} dry ${dur(alert.f.emptyIn)}`
+      ? alert.f.out ? `⚠ ${alert.label} limit` : `⚠ ${alert.label} dry ${dur(alert.f.emptyIn)}`
       : tight
         ? `${label(tight.w.kind)} ∞→${dur(tight.f.nonstopIn)}`
         : pastBits.length > 0
@@ -635,6 +716,7 @@ export const register: Register = (on, options) => {
 
     // ctx: fill of the window, heat-colored. cache: time left of the TTL, draining; cold is an empty red track.
     const ctxPct = l?.ctxPercent ?? (l?.ctxTokens !== undefined && l.ctxWindow ? (l.ctxTokens / l.ctxWindow) * 100 : undefined)
+    const load = ctxLoad(l)
     const cs = cacheState(c.lastAt, ttlMs, t)
     const cacheTint = ramp(cs.state === 'cooling' ? PALETTE.ctx : cs.state === 'cold' ? PALETTE.hot : PALETTE.cache)
     const cacheColor = cs.state === 'cooling' ? hex(PALETTE.ctx.to) : cs.state === 'cold' ? hex(PALETTE.hot.to) : hex(PALETTE.cache.to)
@@ -662,21 +744,21 @@ export const register: Register = (on, options) => {
     if (e.surface === 'desktop' || e.surface === 'mobile') {
       const { Svg } = $.ui.resolve(e)
       const winPal = (kind: string) => PALETTE[kind] ?? PALETTE.five_hour!
-      const row: RowGauge[] = limits.map(({ w, f }) => ({
-        label: label(w.kind),
-        value: pctText(w.percentUsed),
-        valueColor: hex(heat(w.percentUsed)),
-        note: f.resetIn !== undefined ? `↻${dur(f.resetIn)}` : '',
-        pct: w.percentUsed,
-        from: hex(winPal(w.kind).from),
-        to: hex(winPal(w.kind).to),
-        elapsed: f.elapsedPct,
-        forecast: f.atReset,
+      const row: RowGauge[] = limits.map(x => ({
+        label: x.label,
+        value: shownText(x),
+        valueColor: hex(heat(shownPct(x))),
+        note: x.f.resetIn !== undefined ? `↻${dur(x.f.resetIn)}` : '',
+        pct: shownPct(x),
+        from: hex(winPal(x.w.kind).from),
+        to: hex(winPal(x.w.kind).to),
+        elapsed: x.f.elapsedPct,
+        forecast: x.f.atReset,
       }))
       row.push({
         label: 'ctx',
         value: l?.ctxTokens !== undefined ? tok(l.ctxTokens) : pctText(ctxPct),
-        valueColor: hex(heat(ctxPct ?? 0)),
+        valueColor: hex(heat(load ?? 0)),
         note: rt.autoAt !== undefined ? `auto ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : '',
         pct: ctxPct ?? 0,
         mark: rt.autoAt !== undefined && l?.ctxWindow ? (rt.autoAt / l.ctxWindow) * 100 : undefined,
@@ -695,7 +777,7 @@ export const register: Register = (on, options) => {
       })
       const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
-      const svg = rowSvg(row, usd(l?.costUsd), rate, verdictShort, Boolean(alert), doing)
+      const svg = rowSvg(row, usd(l?.costUsd), rate, alert ? outText || dryAt : verdictShort, Boolean(alert), doing)
       const advLine = `${adv.saveTok ? `saves ~${tok(adv.saveTok)}/turn · ` : ''}${adv.why}`
       return (
         <Box flexDirection="column">
@@ -732,8 +814,8 @@ export const register: Register = (on, options) => {
             {limits.map(({ w, f }) => (
               <Box key={`w-${w.kind}`} flexDirection="row" gap={1}>
                 <Text bold>{label(w.kind).padEnd(2)}</Text>
-                {line(`bar-${w.kind}`, barW, w.percentUsed, f.elapsedPct)}
-                <Text bold color={hex(heat(w.percentUsed))}>{pctText(w.percentUsed).padStart(4)}</Text>
+                {line(`bar-${w.kind}`, barW, shownPct({ w, f }), f.elapsedPct)}
+                <Text bold color={hex(heat(shownPct({ w, f })))}>{shownText({ w, f }).padStart(4)}</Text>
                 <Text dimColor>{f.resetIn !== undefined ? `↻${dur(f.resetIn)}`.padEnd(6) : ''.padEnd(6)}</Text>
                 <Text color={f.atReset !== undefined ? hex(heat(f.atReset)) : 'subtle'} dimColor={f.method !== 'profile'}>
                   {f.atReset !== undefined ? `→${pctText(f.atReset)}`.padEnd(5) : '→ –  '}
@@ -746,7 +828,7 @@ export const register: Register = (on, options) => {
             <Box key="ctx" flexDirection="row" gap={1}>
               <Text bold>ctx  </Text>
               {line('bar-ctx', midW, ctxPct ?? 0)}
-              <Text bold color={hex(heat(ctxPct ?? 0))}>{pctText(ctxPct).padStart(4)}</Text>
+              <Text bold color={hex(heat(load ?? 0))}>{pctText(ctxPct).padStart(4)}</Text>
               {showNotes && <Text dimColor>{l?.ctxTokens !== undefined ? `${tok(l.ctxTokens)}/${tok(l.ctxWindow)}${rt.autoAt !== undefined ? ` · auto ${tok(rt.autoAt)}` : ''}` : ''}</Text>}
             </Box>
             <Box key="cache" flexDirection="row" gap={1}>

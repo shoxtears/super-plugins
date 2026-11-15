@@ -59,6 +59,10 @@ export type Forecast = {
   duty?: number
   /** ms until 100% if you keep working without a break. */
   nonstopIn?: number
+  /** The window is used up: `hit` read as 100% (or refused), `likely` projected past 100% since the last reading. */
+  out?: 'hit' | 'likely'
+  /** ms since the reading this rests on. */
+  staleFor?: number
 }
 
 /**
@@ -204,7 +208,37 @@ const isHot = (a: Activity, now: number) => a.lastActiveAt !== undefined && now 
  * of time you usually work (nights and breaks burn nothing), the next half hour at full rate
  * when you are working. `nonstopIn` is how long until 100% if you keep working without a break.
  */
-export function forecast(w: Window, history: Sample[], now: number, prof?: Profile): Forecast {
+export function forecast(w: Window, history: Sample[], now: number, prof?: Profile, readAt?: number): Forecast {
+  // Readings only come with API replies: project from when this one was taken, then move to now,
+  // so a frozen 99% counts down to its run-out instead of being re-projected from every new moment.
+  const t0 = readAt !== undefined ? Math.min(readAt, now) : now
+  const f = forecastAt(w, history, t0, prof)
+  const lag = now - t0
+  if (lag <= 0) return f
+  f.staleFor = lag
+  if (f.resetIn !== undefined) {
+    f.resetIn = Math.max(0, f.resetIn - lag)
+    const len = windowLength(w.kind)
+    if (len !== undefined && f.elapsedPct !== undefined) f.elapsedPct = Math.min(100, f.elapsedPct + (lag / len) * 100)
+  }
+  if (f.nonstopIn !== undefined) f.nonstopIn = Math.max(0, f.nonstopIn - lag)
+  if (f.emptyIn !== undefined && f.out === undefined) {
+    f.emptyIn = Math.max(0, f.emptyIn - lag)
+    if (f.emptyIn === 0) {
+      f.out = 'likely'
+      f.atReset = 100
+    }
+    f.isShort = f.resetIn !== undefined ? f.emptyIn < f.resetIn : f.isShort
+  }
+  return f
+}
+
+/** Marks a window as used up now (the API refused a request at the limit). */
+export function exhausted(f: Forecast): Forecast {
+  return { ...f, out: 'hit', emptyIn: 0, atReset: 100, isShort: (f.resetIn ?? 0) > 0 }
+}
+
+function forecastAt(w: Window, history: Sample[], now: number, prof?: Profile): Forecast {
   const len = windowLength(w.kind)
   const pct = w.percentUsed
   const reset = w.resetsAt ? Date.parse(w.resetsAt) : undefined
@@ -217,6 +251,7 @@ export function forecast(w: Window, history: Sample[], now: number, prof?: Profi
   out.elapsedPct = Math.min(100, (elapsed / len) * 100)
   if (out.elapsedPct >= 1) out.pace = pct / out.elapsedPct
   if (pct >= 100) {
+    out.out = 'hit'
     out.emptyIn = 0
     out.isShort = resetIn > 0
     out.atReset = 100
@@ -361,9 +396,11 @@ export function compactAdvice(x: {
   isShort?: boolean
   /** Turns since the last compaction (or since the session began). */
   turnsSince?: number
+  /** Tokens at which auto-compaction fires; the scale the levels are read on when set. */
+  autoAt?: number
 }): CompactAdvice {
   const none: CompactAdvice = { level: 'none', why: '' }
-  const p = x.ctxPct
+  const p = x.autoAt && x.ctxTokens !== undefined ? (x.ctxTokens / x.autoAt) * 100 : x.ctxPct
   const n = x.ctxTokens
   if (p === undefined || n === undefined || n < 30_000) return none
   const saveTok = Math.max(0, n - afterCompact(n))
