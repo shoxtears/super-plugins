@@ -88,10 +88,16 @@ const agents = atom({ plugin: 'aurora-pulse', key: 'agents' } as const, {} as Re
 const compacting = atom({ plugin: 'aurora-pulse', key: 'compacting' } as const, null as Compacting | null)
 /** A compaction that never reported back is let go after this long. */
 const COMPACT_GIVE_UP = 10 * MIN
+/** A compaction queued for the turn's end that has not started this long after it. */
+const QUEUE_GIVE_UP = 30_000
 
 /** How long a finished subagent stays listed. */
 const AGENT_LINGER = 8000
 const MAX_AGENTS = 4
+/** Engine statuses that mean an agent's run is over ('idle': a teammate waiting for a message). */
+const AGENT_OVER: string[] = ['completed', 'failed', 'killed', 'idle']
+/** A running row the engine's list does not show is let go after this long without a sign of life. */
+const AGENT_SILENT = 10 * MIN
 
 /** The type as a short label: a plugin's prefix dropped, the generic one called 'agent'. */
 const agentLabel = (type: string) => {
@@ -108,16 +114,23 @@ function visibleAgents(map: Record<string, AgentRow>, t: number): AgentRow[] {
 /** Updates one subagent's row, creating it from the engine's agent list when it was not seen spawning. Never throws. */
 async function touchAgent($: EngineInterface, id: string, fn: (a: AgentRow) => AgentRow) {
   try {
-    const map = await read($, agents)
-    let row = map[id]
-    if (!row) {
-      const at = await $.clock.now()
+    const at = await $.clock.now()
+    let seed: AgentRow | undefined
+    if (!(await read($, agents))[id]) {
       const info = (await $.agent.list().catch(() => [])).find(x => x.id === id)
-      row = { id, type: info?.type ?? 'agent', description: info?.description ?? '', since: at, step: 'starting', tools: 0, status: 'running', parent: info?.parentId }
+      // Already over (say, a spawn result arriving after its row was cleared): nothing to bring back.
+      if (info && AGENT_OVER.includes(info.status)) return
+      seed = { id, type: info?.type ?? 'agent', description: info?.description ?? '', since: at, step: 'starting', tools: 0, status: 'running', parent: info?.parentId }
     }
-    const next = fn(row)
-    await update($, agents, m => ({ ...m, [id]: next }))
-    if (next.status === 'running') ensureTick($)
+    // fn runs on the row as it is at write time, so concurrent touches compose instead of overwriting.
+    const out: { row?: AgentRow } = {}
+    await update($, agents, m => {
+      const cur = m[id] ?? seed
+      if (!cur) return m
+      out.row = { ...fn(cur), seenAt: at }
+      return { ...m, [id]: out.row }
+    })
+    if (out.row?.status === 'running') ensureTick($)
   } catch {
     // The list is decoration: a failed write leaves the call alone.
   }
@@ -131,8 +144,9 @@ function ensureTick($: EngineInterface) {
     await update($, now, () => t)
     const map = await read($, agents)
     const cp = await read($, compacting)
-    if (cp && t - cp.since > COMPACT_GIVE_UP) await update($, compacting, () => null)
-    const moving = visibleAgents(map, t).length > 0 || (cp !== null && t - cp.since <= COMPACT_GIVE_UP)
+    const stale = cp !== null && (t - cp.since > COMPACT_GIVE_UP || (cp.phase === 'queued' && !rt.isWorking && rt.idleAt > cp.since && t - rt.idleAt > QUEUE_GIVE_UP))
+    if (stale) await update($, compacting, () => null)
+    const moving = visibleAgents(map, t).length > 0 || (cp !== null && !stale)
     // Drop rows long finished so the map stays small.
     const old = Object.values(map).filter(a => a.endedAt !== undefined && t - a.endedAt > 60_000)
     if (old.length > 0) {
@@ -258,8 +272,8 @@ const rt = {
   /** The advice last toasted, so each moment is told once. */
   adviceToldFor: '',
   isCompacting: false,
-  /** A Compact asked for while a turn ran: it runs when the turn ends. */
-  compactQueued: false,
+  /** When the main turn last ended: a compaction still only queued long after it never started. */
+  idleAt: 0,
   /** Where auto-compaction fires, in tokens; undefined when it is off or not read yet. */
   autoAt: undefined as number | undefined,
   autoOn: undefined as boolean | undefined,
@@ -269,11 +283,15 @@ const rt = {
   learnHour: -1,
   /** The band's width as the surface last reported it, for /pulse stats. */
   lastCols: 0,
+  lastSurface: '',
 }
 
 /** Below this many columns the Desktop band stacks into two slim rows instead of shrinking one wide one. */
 // Desktop reports ~85 columns at full width and ~37-44 with the terminal pane open.
 const NARROW_COLS = 60
+
+/** The slim two-row layout: always on a phone, below NARROW_COLS on Desktop; the terminal draws text. */
+const isNarrow = (surface: string, cols: number) => surface === 'mobile' || (surface === 'desktop' && cols > 0 && cols < NARROW_COLS)
 
 /** Reads the auto-compact threshold: a local estimate, no API call. */
 async function readAutoCompact($: EngineInterface) {
@@ -375,8 +393,7 @@ async function focusFor($: EngineInterface, extra: string): Promise<string> {
  * press mid-turn works too. Falls back to the direct call if the command route is refused.
  */
 async function runCompact($: EngineInterface, extra = ''): Promise<string> {
-  if (rt.isCompacting) return 'aurora-pulse: already compacting'
-  if (await read($, compacting).catch(() => null)) return ''
+  if (await isCompactBusy($)) return ''
   try {
     const busy = rt.isWorking
     const at = await $.clock.now()
@@ -384,51 +401,38 @@ async function runCompact($: EngineInterface, extra = ''): Promise<string> {
     ensureTick($)
     void $.command
       .run({ command: 'compact', args: await focusFor($, extra) })
-      // Done or skipped: the card goes either way (session.compact clears it too when it ran).
-      .then(() => update($, compacting, () => null))
+      // Idle, the command has run by now (or was skipped): the card goes. Mid-turn it may only have
+      // been queued: the card stays until session.compact reports, or the tick lets it go.
+      .then(async () => {
+        if (!rt.isWorking) await update($, compacting, () => null)
+      })
       .catch(async err => {
-      await update($, compacting, () => null).catch(() => undefined)
-      $.ui.toast(`aurora-pulse: compact failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
+        await update($, compacting, () => null).catch(() => undefined)
+        $.ui.toast(`aurora-pulse: compact failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
     return ''
   } catch {
+    await update($, compacting, () => null).catch(() => undefined)
     return directCompact($, extra)
   }
 }
 
+/** A compaction asked for or under way, by any route. */
+async function isCompactBusy($: EngineInterface) {
+  return rt.isCompacting || (await read($, compacting).catch(() => null)) !== null
+}
+
 async function directCompact($: EngineInterface, extra: string): Promise<string> {
+  if (await isCompactBusy($)) return 'aurora-pulse: already compacting'
   rt.isCompacting = true
   try {
     const r = await $.session.compact({ instructions: await focusFor($, extra) })
     return r.skip !== undefined ? `aurora-pulse: compaction skipped (${r.skip})` : ''
   } catch (err) {
-    const why = err instanceof Error ? err.message : String(err)
-    if (/turn/i.test(why)) {
-      rt.compactQueued = true
-      return 'aurora-pulse: compact queued — runs when this turn ends'
-    }
-    return `aurora-pulse: could not compact: ${why}`
+    return `aurora-pulse: could not compact: ${err instanceof Error ? err.message : String(err)}`
   } finally {
     rt.isCompacting = false
   }
-}
-
-/** Runs a queued compaction once the turn has let go: retried a few times while the engine still holds it. */
-function drainQueue($: EngineInterface, attempt = 0) {
-  const waits = [500, 2000, 6000]
-  void $.clock.after(waits[attempt] ?? 6000, async () => {
-    if (rt.isWorking) {
-      rt.compactQueued = true // a new turn began: the next turn end tries again
-      return
-    }
-    const m = await runCompact($)
-    if (rt.compactQueued && attempt < waits.length - 1) {
-      rt.compactQueued = false
-      drainQueue($, attempt + 1)
-      return
-    }
-    if (m) $.ui.toast(m)
-  })
 }
 
 /** Cost per hour: what the last hour of turns cost; a younger session's own average. */
@@ -463,7 +467,10 @@ async function statsText($: EngineInterface): Promise<string> {
     }
   }
   if (lines.length === 0) lines.push('No rate-limit reading yet (API key session, or no reply yet).')
-  if (rt.lastCols) lines.push(`layout: ${rt.lastCols} columns → ${rt.lastCols < NARROW_COLS ? 'narrow' : 'wide'}`)
+  if (rt.lastSurface) {
+    const shape = rt.lastSurface === 'terminal' ? 'text' : isNarrow(rt.lastSurface, rt.lastCols) ? 'narrow' : 'wide'
+    lines.push(`layout: ${rt.lastSurface}, ${rt.lastCols} columns → ${shape}`)
+  }
   if (l) lines.push(`context: ${pctText(l.ctxPercent)} (${tok(l.ctxTokens)} / ${tok(l.ctxWindow)})`)
   const cs = cacheState(c.lastAt, rt.ttlMs, t)
   lines.push(`cache: ${cs.state}${cs.left ? `, ${dur(cs.left)} left` : ''}, hit ${pctText(hitRate(c.read, c.write, c.input))}`)
@@ -530,15 +537,14 @@ export const register: Register = (on, options) => {
       const map = await read($, agents)
       const running = Object.values(map).filter(a => a.status === 'running')
       if (running.length > 0) {
-        const list = await $.agent.list().catch(() => undefined)
-        if (list) {
-          for (const a of running) {
-            const info = list.find(x => x.id === a.id)
-            if (!info || ['completed', 'failed', 'killed'].includes(info.status)) {
-              const status: AgentRow['status'] = info?.status === 'failed' ? 'failed' : info?.status === 'killed' ? 'stopped' : 'done'
-              await touchAgent($, a.id, x => ({ ...x, status, endedAt: at }))
-            }
-          }
+        const list = await $.agent.list().catch(() => [])
+        for (const a of running) {
+          const info = list.find(x => x.id === a.id)
+          // Absence alone is no end (the list may not show every kind of agent): only a long silence is.
+          const over = info ? AGENT_OVER.includes(info.status) : at - (a.seenAt ?? a.since) > AGENT_SILENT
+          if (!over) continue
+          const status: AgentRow['status'] = info?.status === 'failed' ? 'failed' : info?.status === 'killed' ? 'stopped' : 'done'
+          await touchAgent($, a.id, x => ({ ...x, status, endedAt: at, step: info?.status === 'idle' ? 'idle' : x.step }))
         }
       }
       if (rt.isWorking || rt.isCompacting) return
@@ -603,7 +609,7 @@ export const register: Register = (on, options) => {
     const a = e as unknown as Record<string, unknown>
     if (typeof a.agentId === 'string') {
       const step = describeCall(String(e.tool), a)
-      await touchAgent($, a.agentId, x => ({ ...x, step, tools: x.tools + 1, status: 'running', endedAt: undefined }))
+      void touchAgent($, a.agentId, x => ({ ...x, step, tools: x.tools + 1, status: 'running', endedAt: undefined }))
       return next(e)
     }
     if (!rt.isWorking) return next(e)
@@ -628,10 +634,7 @@ export const register: Register = (on, options) => {
     }
     rt.isWorking = false
     await update($, activity, () => null).catch(() => undefined)
-    if (rt.compactQueued) {
-      rt.compactQueued = false
-      drainQueue($)
-    }
+    rt.idleAt = await $.clock.now().catch(() => 0)
     const at = await $.clock.now()
     const u = e.usage
     const prev = await read($, live)
@@ -744,7 +747,6 @@ export const register: Register = (on, options) => {
         return { ...prev, ctxTokens: after, ctxPercent: after !== undefined && prev.ctxWindow ? (after / prev.ctxWindow) * 100 : undefined }
       })
       rt.adviceToldFor = ''
-      rt.compactQueued = false
       void readAutoCompact($)
       if (r.tokensBefore !== undefined) {
         $.ui.toast(`aurora-pulse: compacted ${tok(r.tokensBefore)} → ${tok(r.tokensAfter)}`, { timeoutMs: 6000 })
@@ -792,6 +794,8 @@ export const register: Register = (on, options) => {
     const t = await read($, now)
     const { Box, Text, Button } = $.ui.resolve(e)
     const cols = e.props.bodyColumns
+    rt.lastCols = cols
+    rt.lastSurface = e.surface
     const isTerminal = e.surface === 'terminal'
     rt.bandId = e.requestId
 
@@ -912,6 +916,10 @@ export const register: Register = (on, options) => {
       depth: depthOf(a),
     }))
     const moreAgents = Math.max(0, shownAgents.length - MAX_AGENTS)
+    // Terminal rows: two for the gauges, one for the compacting or advice line, the rest for agents.
+    const termRoom = Math.max(0, e.props.maxRows - 2 - (cp || showAdvice ? 1 : 0))
+    const termAgents = agentLines.length + moreAgents > termRoom ? Math.max(0, termRoom - 1) : agentLines.length
+    const termHidden = shownAgents.length - termAgents
     const advColor = adv.level === 'urgent' ? 'error' : adv.level === 'now' ? 'warning' : 'subtle'
     const advText = `⇣ ${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
 
@@ -953,13 +961,12 @@ export const register: Register = (on, options) => {
       })
       const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
-      rt.lastCols = cols
-      const narrow = cols > 0 && cols < NARROW_COLS
+      const narrow = isNarrow(e.surface, cols)
       const W = narrow ? NARROW_W : ROW_W
       const verdictDesk = alert ? outText || dryAt : verdictShort
       // Narrow: two cells and the money on top, two cells and the verdict below, both near 1:1.
       const rows = narrow
-        ? [rowSvg(row.slice(0, 2), usd(l?.costUsd), rate, '', false, undefined, W), rowSvg(row.slice(2, 4), '', '', verdictDesk, Boolean(alert), doing, W)]
+        ? [rowSvg(row.slice(0, 2), usd(l?.costUsd), rate, '', false, undefined, W), rowSvg(row.slice(2, 4), '', '', verdictDesk, Boolean(alert), doing, W, 2)]
         : [rowSvg(row, usd(l?.costUsd), rate, verdictDesk, Boolean(alert), doing)]
       // Whole phrases only: drop the savings before cutting a word.
       const ADV_MAX = 70
@@ -1057,7 +1064,7 @@ export const register: Register = (on, options) => {
             )}
           </Box>
         </Box>
-        {agentLines.slice(0, Math.max(0, e.props.maxRows - 2 - (showAdvice ? 1 : 0))).map((a, i) => (
+        {agentLines.slice(0, termAgents).map((a, i) => (
           <Box key={`ag-${i}`} flexDirection="row" gap={1}>
             <Text>{'  '.repeat(a.depth)}</Text>
             <Text color={a.status === 'running' ? '#2fe0c0' : a.status === 'done' ? '#5fd38a' : a.status === 'failed' ? 'error' : 'subtle'}>
@@ -1068,6 +1075,11 @@ export const register: Register = (on, options) => {
             <Text dimColor wrap="truncate-end">{`⎿ ${clip(a.step, 34)} · ${a.tools} tools · ${a.elapsed}`}</Text>
           </Box>
         ))}
+        {termHidden > 0 && termRoom > 0 && (
+          <Box key="ag-more" flexDirection="row">
+            <Text dimColor>{`  +${termHidden} more`}</Text>
+          </Box>
+        )}
         {cp && (
           <Box key="compacting" flexDirection="row" gap={1}>
             <Text color="#7fd8c8">{cp.phase === 'running' ? `◐ compacting · ${cpElapsed}` : '◌ compact queued · starts when this turn ends'}</Text>

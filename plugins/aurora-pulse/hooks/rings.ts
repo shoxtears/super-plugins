@@ -53,14 +53,15 @@ function cell(g: RowGauge, x: number, i: number): string {
 ${tick}${mark}`
 }
 
-export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: string, warn: boolean, doing?: string, W = ROW_W): string {
+/** `first`: the index of the first gauge, so two rows on one page never share an SVG id. */
+export function rowSvg(gauges: RowGauge[], cost: string, rate: string, verdict: string, warn: boolean, doing?: string, W = ROW_W, first = 0): string {
   const shown = gauges.slice(0, 4)
-  const cells = shown.map((g, i) => cell(g, i * (CELL_W + GAP), i)).join('')
+  const cells = shown.map((g, i) => cell(g, i * (CELL_W + GAP), first + i)).join('')
   const right = shown.length * (CELL_W + GAP) - 4
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${ROW_H}" width="${W}" height="${ROW_H}">
 ${cells}
-<defs><clipPath id="rc"><rect x="${right}" y="0" width="${W - right}" height="${ROW_H}"/></clipPath></defs>
-<g clip-path="url(#rc)">
+<defs><clipPath id="rc${first}"><rect x="${right}" y="0" width="${W - right}" height="${ROW_H}"/></clipPath></defs>
+<g clip-path="url(#rc${first})">
 <text x="${W}" y="14" text-anchor="end" ${FONT} font-size="13"><tspan font-weight="600" fill="${TEXT}">${esc(cost)}</tspan><tspan dx="6" font-size="11" fill="${MUTED}">${esc(rate)}</tspan></text>
 ${doing
   ? `<circle cx="${W - 4}" cy="24.5" r="3" fill="#2fe0c0"><animate attributeName="opacity" values="1;.25;1" dur="1.4s" repeatCount="indefinite"/></circle><text x="${W - 12}" y="28" text-anchor="end" ${FONT} font-size="11" fill="#9fdcd0">${esc(doing)}</text>`

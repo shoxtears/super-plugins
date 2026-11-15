@@ -51,6 +51,8 @@ export type AgentRow = {
   status: 'running' | 'done' | 'failed' | 'stopped'
   endedAt?: number
   parent?: string
+  /** The last sign of life: any event that touched the row. */
+  seenAt?: number
 }
 
 /** A compaction in flight: `queued` waits for the turn to end, `running` is summarizing. */
