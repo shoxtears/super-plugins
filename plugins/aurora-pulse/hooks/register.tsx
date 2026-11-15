@@ -906,7 +906,10 @@ export const register: Register = (on, options) => {
       const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
       const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
       const svg = rowSvg(row, usd(l?.costUsd), rate, alert ? outText || dryAt : verdictShort, Boolean(alert), doing)
-      const advLine = `${adv.saveTok ? `saves ~${tok(adv.saveTok)}/turn · ` : ''}${adv.why}`
+      // Whole phrases only: drop the savings before cutting a word.
+      const ADV_MAX = 70
+      const withSave = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
+      const advLine = withSave.length <= ADV_MAX ? withSave : adv.why
       return (
         <Box flexDirection="column">
           <Box key="pulse" flexDirection="row" justifyContent="center" paddingX="xs">
@@ -922,7 +925,7 @@ export const register: Register = (on, options) => {
           )}
           {showAdvice && adv.level !== 'none' && (
             <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
-              <Svg source={adviceSvg(clip(advLine, 78), adv.level, ROW_W - 110)} alt={advLine} />
+              <Svg source={adviceSvg(clip(advLine, ADV_MAX), adv.level, ROW_W - 110)} alt={withSave} />
               <Button key="compact" variant={adv.level === 'tip' ? 'secondary' : 'primary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
                 {e.props.isWorking ? 'Compact after turn' : 'Compact'}
               </Button>

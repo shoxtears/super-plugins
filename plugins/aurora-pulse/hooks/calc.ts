@@ -405,12 +405,12 @@ export function compactAdvice(x: {
   if (p === undefined || n === undefined || n < 30_000) return none
   const saveTok = Math.max(0, n - afterCompact(n))
   if (saveTok < 15_000) return none
-  const ctx = `ctx ${tok(n)}`
-  if (p >= 85) return { level: 'urgent', why: `${ctx}: auto-compact is close — compact now, on your terms`, saveTok }
-  if (x.cache.state === 'cold' && p >= 30) return { level: 'now', why: `${ctx}, cache cold: the next turn re-sends it all anyway — best moment`, saveTok }
-  if (x.isShort && p >= 30) return { level: 'now', why: `${ctx} while a limit runs dry: a smaller context stretches it`, saveTok }
-  if (x.cache.state === 'cooling' && p >= 45) return { level: 'tip', why: `${ctx}, cache cold in ${dur(x.cache.left)}: compact then, at a task boundary`, saveTok }
-  if (p >= 65 && (x.turnsSince ?? 99) >= 3) return { level: 'tip', why: `${ctx}: each turn re-reads it — compact at the next task boundary`, saveTok }
+  // Short on purpose: the reason shares one line with a headline and the savings.
+  if (p >= 85) return { level: 'urgent', why: 'auto-compact is close — do it on your terms', saveTok }
+  if (x.cache.state === 'cold' && p >= 30) return { level: 'now', why: 'cache is cold, the next turn re-sends it all', saveTok }
+  if (x.isShort && p >= 30) return { level: 'now', why: 'a limit runs low, a smaller context stretches it', saveTok }
+  if (x.cache.state === 'cooling' && p >= 45) return { level: 'tip', why: `cache cold in ${dur(x.cache.left)}, compact then`, saveTok }
+  if (p >= 65 && (x.turnsSince ?? 99) >= 3) return { level: 'tip', why: 'every turn re-reads it, compact at a task break', saveTok }
   return none
 }
 
