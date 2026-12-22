@@ -280,43 +280,73 @@ function forecastAt(w: Window, history: Sample[], now: number, prof?: Profile): 
   const hot = isHot(act, now) && rate !== undefined ? Math.min(resetIn, HOT_FOR) : 0
 
   /** Walks the time left hour by hour, `perHour(t, t2)` giving the % each stretch adds. */
-  const walk = (perHour: (t: number, next: number) => number) => {
+  const walk = (perHour: (t: number, next: number) => number): Walk => {
     let used = pct
+    let emptyIn: number | undefined
     for (let t = now; t < reset!; ) {
       const next = Math.min(reset!, t + HOUR)
       const add = perHour(t, next)
-      if (out.emptyIn === undefined && add > 0 && used + add >= 100) out.emptyIn = t - now + ((100 - used) / add) * (next - t)
+      if (emptyIn === undefined && add > 0 && used + add >= 100) emptyIn = t - now + ((100 - used) / add) * (next - t)
       used += add
       t = next
     }
-    out.ratePerHour = resetIn > 0 ? ((used - pct) / resetIn) * HOUR : 0
-    out.atReset = Math.min(100, used)
-    out.isShort = out.emptyIn !== undefined && out.emptyIn < resetIn
+    return { atReset: Math.min(100, used), emptyIn }
   }
   /** The share of [t, next) that falls in the hot stretch right after now. */
   const hotShare = (t: number, next: number) => Math.max(0, Math.min(next, now + hot) - t) / (next - t)
 
-  if (isMature(w.kind, prof)) {
-    out.method = 'profile'
+  /** Your usual hours, scaled by how this window runs against them. */
+  const byProfile = () => {
     const soFar = expected(w.kind, prof!, start, now)
     const conf = Math.min(1, elapsed / (len * 0.3))
     const raw = soFar >= 1 ? pct / soFar : 1
     const scale = Math.max(0.3, Math.min(3, 1 + conf * (raw - 1)))
-    walk((t, next) => {
+    return walk((t, next) => {
       const usual = expected(w.kind, prof!, t, next) * scale
       const h = hotShare(t, next)
       return h > 0 ? h * rate! * ((next - t) / HOUR) + (1 - h) * usual : usual
     })
-    return out
   }
-
-  if (rate === undefined) return out
-  out.method = 'trend'
-  walk((t, next) => {
-    const h = hotShare(t, next)
-    return rate * (h + (1 - h) * act.duty) * ((next - t) / HOUR)
-  })
+  /** The recent working rate times the share of time you work. */
+  const byTrend = () =>
+    walk((t, next) => {
+      const h = hotShare(t, next)
+      return rate! * (h + (1 - h) * act.duty) * ((next - t) / HOUR)
+    })
+  const a = isMature(w.kind, prof) ? byProfile() : undefined
+  const b = rate !== undefined ? byTrend() : undefined
+  if (!a && !b) return out
+  out.method = a ? 'profile' : 'trend'
+  // The figure is the middle of the two; the warning goes by the one that runs out first,
+  // which on recorded windows missed fewer limits.
+  const both = [a, b].filter((x): x is Walk => x !== undefined)
+  out.atReset = both.reduce((n, x) => n + x.atReset, 0) / both.length
+  out.ratePerHour = resetIn > 0 ? ((out.atReset - pct) / resetIn) * HOUR : 0
+  const empties = both.map(x => x.emptyIn).filter((x): x is number => x !== undefined)
+  if (empties.length > 0) out.emptyIn = Math.min(...empties)
+  out.isShort = out.emptyIn !== undefined && out.emptyIn < resetIn
   return out
+}
+
+type Walk = { atReset: number; emptyIn?: number }
+
+/** A forecast written down when it was made, to be held against what came. */
+export type Guess = { kind: string; r: number; at: number; p: number }
+
+/** At most one forecast an hour for each window. */
+export function addGuess(list: Guess[], g: Guess): Guess[] {
+  const last = list.filter(x => x.kind === g.kind).pop()
+  return last && g.at - last.at < HOUR ? list : [...list, g].slice(-400)
+}
+
+/** How far past forecasts were off, in points, over finished windows whose peak is known. */
+export function guessError(list: Guess[], kind: string, peaks: Peak[], now: number): { count: number; off?: number } {
+  const errs = list.flatMap(g => {
+    if (g.kind !== kind || g.r > now) return []
+    const peak = peaks.find(x => sameReset(x.r, g.r))
+    return peak ? [Math.abs(g.p - Math.min(100, peak.p))] : []
+  })
+  return { count: errs.length, off: errs.length > 0 ? errs.reduce((a, x) => a + x, 0) / errs.length : undefined }
 }
 
 /** Peak each finished window reached: one per reset time, newest last. */
@@ -369,49 +399,80 @@ export function hitRate(read: number, write: number, input: number): number | un
   return all > 0 ? (read / all) * 100 : undefined
 }
 
-export type CompactLevel = 'none' | 'tip' | 'now' | 'urgent'
+export type CompactLevel = 'none' | 'ready' | 'now'
 
 export type CompactAdvice = {
+  /** `ready`: worth it whenever you like, the button is there. `now`: a good moment, and `why` says so. */
   level: CompactLevel
-  /** One short reason, shown beside the compact button. */
   why: string
-  /** Tokens each later turn would no longer re-send. */
-  saveTok?: number
+  /** Expected size afterwards. */
+  after?: number
 }
 
-/** About what a summary keeps: an eighth of the context, at least 12k. */
-export const afterCompact = (tokens: number) => Math.max(12_000, Math.round(tokens * 0.12))
+/** One finished compaction of the main conversation. */
+export type CompactRun = { before: number; after: number; ms: number }
+
+const median = (list: number[]): number | undefined => {
+  const a = [...list].sort((x, y) => x - y)
+  return a.length === 0 ? undefined : a.length % 2 ? a[(a.length - 1) / 2] : (a[a.length / 2 - 1]! + a[a.length / 2]!) / 2
+}
+
+/** What a compaction will likely leave, and how long it takes: the median of your own past ones, else a plain guess. */
+export function compactGuess(tokens: number, runs: CompactRun[]): { after: number; ms: number } {
+  const own = runs.slice(-20)
+  const known = own.length >= 3
+  const after = known ? median(own.map(r => r.after))! : Math.max(12_000, tokens * 0.12)
+  return { after: Math.round(Math.min(after, tokens)), ms: (known ? median(own.map(r => r.ms)) : undefined) ?? 45_000 }
+}
+
+/** Turns until auto-compaction, as a range: a heavy turn grows the context many times more than a usual one. */
+export function turnsLeft(tokens: number | undefined, autoAt: number | undefined, growth: number[]): string {
+  if (tokens === undefined || autoAt === undefined) return ''
+  const room = autoAt - tokens
+  if (room <= 0) return 'auto next'
+  const g = growth.slice(-60).filter(x => x > 0).sort((a, b) => a - b)
+  if (g.length < 5) return ''
+  const few = Math.floor(room / g[Math.floor(0.85 * (g.length - 1))]!)
+  const many = Math.floor(room / median(g)!)
+  if (few >= 30) return 'auto 30+ turns'
+  if (many <= 1) return 'auto ~1 turn'
+  const lo = Math.max(1, few)
+  return lo === many ? `auto ~${many} turns` : `auto ${lo}–${Math.min(many, 99)} turns`
+}
+
+/** From here on compacting is offered. */
+export const COMPACT_FROM = 150_000
 
 /**
- * When compacting pays. Every turn re-sends the whole context; a warm cache makes that cheap,
- * a cold one does not, and a compaction throws the cache away either way. So the best moment
- * is when the cache is already cold, or close to it; the worst is mid-task with a hot cache
- * and a small context.
+ * When to offer a compaction. The button is there from 150k tokens; a moment is called good
+ * when nothing is in flight or the cache is lost anyway, or when auto-compaction is near.
  */
 export function compactAdvice(x: {
   ctxPct?: number
   ctxTokens?: number
   cache: CacheState
-  /** A rate-limit window is forecast to run out before its reset. */
+  /** A rate-limit window is about to run out. */
   isShort?: boolean
-  /** Turns since the last compaction (or since the session began). */
-  turnsSince?: number
   /** Tokens at which auto-compaction fires; the scale the levels are read on when set. */
   autoAt?: number
+  /** Every request of the last prompt is finished. */
+  allDone?: boolean
+  runs?: CompactRun[]
 }): CompactAdvice {
   const none: CompactAdvice = { level: 'none', why: '' }
   const p = x.autoAt && x.ctxTokens !== undefined ? (x.ctxTokens / x.autoAt) * 100 : x.ctxPct
   const n = x.ctxTokens
   if (p === undefined || n === undefined || n < 30_000) return none
-  const saveTok = Math.max(0, n - afterCompact(n))
-  if (saveTok < 15_000) return none
-  // Short on purpose: the reason shares one line with a headline and the savings.
-  if (p >= 85) return { level: 'urgent', why: 'auto-compact is close — do it on your terms', saveTok }
-  if (x.cache.state === 'cold' && p >= 30) return { level: 'now', why: 'cache is cold, the next turn re-sends it all', saveTok }
-  if (x.isShort && p >= 30) return { level: 'now', why: 'a limit runs low, a smaller context stretches it', saveTok }
-  if (x.cache.state === 'cooling' && p >= 45) return { level: 'tip', why: `cache cold in ${dur(x.cache.left)}, compact then`, saveTok }
-  if (p >= 65 && (x.turnsSince ?? 99) >= 3) return { level: 'tip', why: 'every turn re-reads it, compact at a task break', saveTok }
-  return none
+  const { after } = compactGuess(n, x.runs ?? [])
+  if (n - after < 15_000) return none
+  const now = (why: string): CompactAdvice => ({ level: 'now', why, after })
+  if (p >= 85) return now('close to auto-compact')
+  if (n < COMPACT_FROM) return none
+  if (x.allDone) return now('all requests are done')
+  if (x.cache.state === 'cold') return now('the cache has expired')
+  if (x.isShort) return now('a smaller context stretches your limit')
+  if (x.cache.state === 'cooling') return now(`the cache expires in ${dur(x.cache.left)}`)
+  return { level: 'ready', why: '', after }
 }
 
 export function dur(ms: number | undefined): string {

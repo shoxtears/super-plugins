@@ -7,7 +7,13 @@ A shared marketplace of Claude Code mods. Add yours under `plugins/<name>/` and 
 | Mod | What it does |
 | --- | --- |
 | `aurora-fjord` | Theme for the desktop and mobile apps: a clear night sky with soft, slowly drifting aurora blobs behind frosted panels, a pastel dawn in light mode. `/aurora [auto\|night\|dawn] [calm\|normal\|vivid\|still] [glass 0-100] [reset]` tunes it. |
-| `aurora-pulse` | One clean row above the prompt: 5h and 7d limits (used, elapsed tick, forecast at reset), context, prompt-cache warmth and hit rate, cost and burn rate, plus a live "what Claude is doing" line while a turn runs. `/pulse [stats\|compact [what to keep]]` — stats, or a focused compaction. Also advises when compacting pays off (cold cache, a limit running dry, context near auto-compact). |
+| `aurora-pulse` | Splits a long prompt into requests, tracks each one, and sends Claude back once for any it left without a word. Every compaction, `/compact`, the button or automatic, carries the open requests, decisions, failed attempts and your messages word for word. A Compact button appears from 150k tokens. The row above the prompt shows 5h and 7d limits with a forecast, context, cache and cost. `/pulse [stats\|requests\|compact [what to keep]]`. |
+
+### aurora-pulse: what it sends and keeps
+
+- A prompt of 100 characters, three sentences or a list, and any prompt written while a request is open, is read by Haiku on your own Claude account. This counts toward your usage.
+- Your messages and the request list are kept with the session and go away with `/clear`. Compaction sizes, context growth and past forecasts are kept across sessions, on your computer.
+- Background programs (`claude -p`, the SDK) keep no request list. `AURORA_CONTRACT=0` turns the list off, `AURORA_CONTRACT=1` turns it on everywhere.
 
 ## Install
 
