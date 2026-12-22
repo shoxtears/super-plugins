@@ -35,8 +35,9 @@ import { beforeTurn, clearContract, compactWithContract, isContractOn, noteCall,
 import { batch, headline } from './core/headline.ts'
 import { emptyContract, outstanding } from './core/model.ts'
 import { GLYPH, LABEL, TONE, act as runAction, openPane, registerPanel } from './panel.tsx'
-import { NARROW_W, ROW_W, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
-import type { AgentLine, RowGauge } from './rings.ts'
+import { drawBand } from './band.tsx'
+import type { AgentLine, Meter, Status, Tone } from './band.tsx'
+import { barSvg, costSvg } from './bars.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
 const secs = (ms: number) => {
@@ -44,7 +45,6 @@ const secs = (ms: number) => {
   return v < 60 ? `${v}s` : `${Math.floor(v / 60)}m${String(v % 60).padStart(2, '0')}s`
 }
 /** The activity corner: the phrase clipped so phrase and time stay within `max` characters. */
-const DOING_MAX = 26
 const doingText = (text: string, time: string, max: number) => `${clip(text.replace(/\s+/g, ' ').trim(), Math.max(6, max - time.length - 3))} · ${time}`
 const clip = (t: string, n = 34) => (t.length > n ? `${t.slice(0, n - 1)}…` : t)
 
@@ -925,7 +925,7 @@ export const register: Register = (on, options) => {
           contract: await read($, contract),
           carry: await read($, carry),
           isWorking: e.props.isWorking,
-          compactWhy: adv.level === 'now' && !e.props.isWorking ? `${adv.why}, ${tok(l?.ctxTokens)} to about ${tok(adv.after)}` : undefined,
+          compactWhy: adv.level === 'now' && !e.props.isWorking ? `${adv.why}, ${tok(l?.ctxTokens)} → about ${tok(adv.after)}` : undefined,
           size: tok,
         })
       : undefined
@@ -958,7 +958,7 @@ export const register: Register = (on, options) => {
     const guess = compactGuess(l?.ctxTokens ?? 0, rt.runs)
     /** The one line under the gauges: what matters now, its buttons, and Compact at the end. */
     const messageLine = (isSlim: boolean) => (
-      <Box key="line" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap={1} marginTop={isTerminal ? undefined : 'sm'} paddingX={isTerminal ? undefined : 'xs'}>
+      <Box key="line" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap={1}>
         <Box key="words" flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
           {head && <Text color={TONE[head.tone]}>{GLYPH[head.tone]}</Text>}
           {head && <Text bold={head.tone !== 'plain'} color={head.tone === 'plain' || head.tone === 'good' ? undefined : TONE[head.tone]} wrap="truncate-end">{head.title}</Text>}
@@ -970,7 +970,7 @@ export const register: Register = (on, options) => {
           ))}
           {canCompact && (
             <Button key="compact" variant="primary" onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
-              {e.props.isWorking ? 'Compact after this turn' : 'Compact'}
+              {e.props.isWorking ? 'Compact after turn' : 'Compact'}
             </Button>
           )}
         </Box>
@@ -980,72 +980,91 @@ export const register: Register = (on, options) => {
     const act = await read($, activity)
     // Desktop and mobile: the whole row as one SVG that scales to fit its slot, advice under it.
     if (e.surface === 'desktop' || e.surface === 'mobile') {
-      const { Svg } = $.ui.resolve(e)
-      const winPal = (kind: string) => PALETTE[kind] ?? PALETTE.five_hour!
-      const row: RowGauge[] = limits.map(x => ({
-        label: x.label,
-        value: shownText(x),
-        valueColor: hex(heat(shownPct(x))),
-        note: x.f.resetIn !== undefined ? `↻${dur(x.f.resetIn)}` : '',
-        pct: shownPct(x),
-        from: hex(winPal(x.w.kind).from),
-        to: hex(winPal(x.w.kind).to),
-        elapsed: x.f.elapsedPct,
-        forecast: x.f.atReset,
-      }))
-      row.push({
-        label: 'ctx',
-        value: l?.ctxTokens !== undefined ? tok(l.ctxTokens) : pctText(ctxPct),
-        valueColor: hex(heat(load ?? 0)),
-        note: turnsLeft(l?.ctxTokens, rt.autoAt, rt.growth) || (rt.autoAt !== undefined) ? turnsLeft(l?.ctxTokens, rt.autoAt, rt.growth) || `auto ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : '',
-        pct: ctxPct ?? 0,
-        mark: rt.autoAt !== undefined && l?.ctxWindow ? (rt.autoAt / l.ctxWindow) * 100 : undefined,
-        from: hex(PALETTE.ctx!.from),
-        to: hex(PALETTE.ctx!.to),
+      const pal = (p: { from: number; to: number }) => ({ from: hex(p.from), to: hex(p.to) })
+      const tone = (pct: number): Tone | undefined => (pct >= 95 ? 'error' : pct >= 80 ? 'warning' : undefined)
+      const meters: Meter[] = limits.map(x => {
+        const dry = alert?.label === x.label && !alert.f.out && x.f.emptyIn !== undefined
+        return {
+          key: x.w.kind,
+          label: x.label,
+          value: shownText(x),
+          tone: tone(shownPct(x)) ?? (dry ? 'warning' : undefined),
+          note: dry ? `out ${clockAt(t + x.f.emptyIn!, t)}` : x.f.resetIn !== undefined ? `↻ ${dur(x.f.resetIn)}` : undefined,
+          noteTone: dry ? 'warning' : undefined,
+          bar: barSvg({ pct: shownPct(x), ...pal(PALETTE[x.w.kind] ?? PALETTE.five_hour!), elapsed: x.f.elapsedPct, forecast: x.f.atReset }),
+          alt: `${x.label} limit, ${shownText(x)} used`,
+        }
       })
-      const cachePal = cs.state === 'cooling' ? PALETTE.ctx! : cs.state === 'cold' ? PALETTE.hot! : PALETTE.cache!
-      row.push({
+      // Right after a compaction the engine reports no size until the next reply: the compacted size stands in.
+      const ctxNow = l?.ctxTokens ?? (await read($, compacted))?.after
+      const ctxFill = ctxPct ?? (ctxNow !== undefined && l?.ctxWindow ? (ctxNow / l.ctxWindow) * 100 : 0)
+      const left = turnsLeft(ctxNow, rt.autoAt, rt.growth)
+      meters.push({
+        key: 'ctx',
+        label: 'ctx',
+        value: ctxNow !== undefined ? tok(ctxNow) : pctText(ctxPct),
+        tone: ctxNow === undefined && ctxPct === undefined ? 'subtle' : tone(load ?? 0),
+        note: left === 'auto next' ? left : rt.autoAt !== undefined ? `of ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : undefined,
+        bar: barSvg({ pct: ctxFill, ...pal(PALETTE.ctx!), mark: rt.autoAt !== undefined && l?.ctxWindow ? (rt.autoAt / l.ctxWindow) * 100 : undefined }),
+        alt: `Context, ${ctxFill.toFixed(0)}% full`,
+      })
+      meters.push({
+        key: 'cache',
         label: 'cache',
         value: cs.state === 'none' ? '–' : cs.left ? dur(cs.left) : 'cold',
-        valueColor: cs.state === 'none' ? '#6f8794' : cacheColor,
-        note: lastHit !== undefined ? `hit ${pctText(lastHit)}` : '',
-        pct: cs.warmth * 100,
-        from: hex(cachePal.from),
-        to: hex(cachePal.to),
+        tone: cs.state === 'cooling' ? 'warning' : cs.state === 'none' || cs.state === 'cold' ? 'subtle' : undefined,
+        note: lastHit !== undefined ? `hit ${pctText(lastHit)}` : undefined,
+        bar: barSvg({ pct: cs.warmth * 100, ...pal(cs.state === 'cooling' ? PALETTE.ctx! : PALETTE.cache!) }),
+        alt: 'Prompt cache time left',
       })
-      const doing = act ? doingText(act.text, secs(t - act.since), DOING_MAX) : undefined
-      const rate = perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : ''
-      const narrow = isNarrow(e.surface, cols)
-      const W = narrow ? NARROW_W : ROW_W
-      const verdictDesk = alert ? outText || dryAt : verdictShort
-      // Narrow: two cells and the money on top, two cells and the verdict below, both near 1:1.
-      const rows = narrow
-        ? [rowSvg(row.slice(0, 2), usd(l?.costUsd), rate, '', false, undefined, W), rowSvg(row.slice(2, 4), '', '', verdictDesk, Boolean(alert), doing, W, 2)]
-        : [rowSvg(row, usd(l?.costUsd), rate, verdictDesk, Boolean(alert), doing)]
-      return (
-        <Box flexDirection="column">
-          {rows.map((src, i) => (
-            <Box key={`pulse-${i}`} flexDirection="row" justifyContent="center" paddingX="xs" marginTop={i > 0 ? 'xs' : undefined}>
-              <Svg source={src} alt={i === 0 ? `Usage: ${row.map(g => `${g.label} ${g.value}`).join(', ')}; spent ${usd(l?.costUsd)}` : verdictDesk} />
-            </Box>
-          ))}
-          {agentLines.length > 0 && (
-            <Box key="agents" flexDirection="row" justifyContent="center" paddingX="xs" marginTop="xs">
-              <Svg
-                source={agentsSvg(agentLines, moreAgents, W)}
-                alt={`Subagents: ${agentLines.map(a => `${a.type} ${a.description}, ${a.step}`).join('; ')}`}
-              />
-            </Box>
-          )}
-          {cp && (
-            <Box key="compacting" flexDirection="row" justifyContent="center" marginTop="sm" paddingX="xs">
-              <Svg source={compactingSvg(cp.phase, cpElapsed, W, t - cp.since, guess.ms, openCount)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
-            </Box>
-          )}
-          {!cp && showLine && messageLine(narrow)}
-          {below}
-        </Box>
-      )
+      meters.push({
+        key: 'cost',
+        value: usd(l?.costUsd),
+        note: perHour !== undefined && perHour > 0.005 ? `${usd(perHour)}/h` : undefined,
+        bar: costSvg((await read($, turns)).map(r => r.costUsd ?? 0)),
+        alt: 'What each of the last turns cost',
+      })
+
+      const slim = isNarrow(e.surface, cols)
+      const phrase = (x: string) => x.charAt(0).toUpperCase() + x.slice(1)
+      const buttons: Status['actions'] = [
+        ...(head?.actions ?? []).map(a => ({ key: `do-${a}`, label: LABEL[a], onPress: () => void runAction($, a, head!) })),
+        ...(canCompact
+          ? [{ key: 'compact', label: e.props.isWorking && !slim ? 'Compact after turn' : 'Compact', isPrimary: true, onPress: () => void runCompact($).then(m => m && $.ui.toast(m)) }]
+          : []),
+      ]
+      // One line, always there, so the band keeps its height: what is under way, else what needs
+      // the person, else a warning, else how the limits look.
+      let status: Status
+      if (cp) {
+        const share = cp.phase === 'running' ? (1 - Math.exp((-1.6 * (t - cp.since)) / Math.max(1000, guess.ms))) * 100 : 0
+        status = {
+          glyph: '●',
+          tone: 'success',
+          title: cp.phase === 'running' ? 'Compacting' : 'Compacts when this turn ends',
+          detail: openCount > 0 ? `${openCount} open ${openCount === 1 ? 'request' : 'requests'} and your messages are saved` : 'your messages are saved word for word',
+          note: cp.phase === 'running' ? `${cpElapsed} of about ${secs(guess.ms)}` : undefined,
+          progress: cp.phase === 'running' ? { bar: barSvg({ pct: share, ...pal(PALETTE.cache!) }), alt: 'Compaction progress' } : undefined,
+          actions: [],
+        }
+      } else if (act && e.props.isWorking && head?.tone !== 'bad') {
+        status = { glyph: '●', tone: 'success', title: phrase(act.text.replace(/\s+/g, ' ').trim()), detail: secs(t - act.since), note: slim ? undefined : head?.title, actions: buttons }
+      } else if (head) {
+        status = { glyph: GLYPH[head.tone], tone: TONE[head.tone] as Tone, title: head.title, detail: head.detail || undefined, actions: buttons }
+      } else if (alert) {
+        const resets = alert.f.resetIn !== undefined ? `resets at ${clockAt(t + alert.f.resetIn, t)}` : undefined
+        status = { glyph: '!', tone: alert.f.out ? 'error' : 'warning', title: alert.f.out === 'hit' ? `${alert.label} limit reached` : alert.f.out ? `${alert.label} limit likely used up` : dryAt, detail: resets, actions: buttons }
+      } else {
+        const title = tight
+          ? `${label(tight.w.kind)} would last ${dur(tight.f.nonstopIn)} of nonstop work`
+          : /\d/.test(left) && (ctxNow ?? 0) >= 100_000
+            ? `Compacts by itself in ${left.replace('auto ', '')}`
+            : pastBits.length > 0
+            ? `Past windows: ${[p5.avg !== undefined && `5h ended at ${pctText(p5.avg)} on average`, p7.lastPeak !== undefined && `7d at ${pctText(p7.lastPeak)}`].filter(Boolean).join(', ')}`
+            : 'Learning how you use your limits'
+        status = { title, isQuiet: true, actions: buttons }
+      }
+      return drawBand($.ui.resolve(e) as Parameters<typeof drawBand>[0], { meters, agents: agentLines, more: moreAgents, status, columns: cols, isSlim: slim }, below)
     }
 
     return (
