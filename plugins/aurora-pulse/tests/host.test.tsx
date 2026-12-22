@@ -114,15 +114,43 @@ test('when they cannot be put back, the band says so and offers it', async ($, o
   await ui.unmount()
 })
 
-test('a small model that fails leaves the long prompt as one request, and the turn unharmed', async ($, on) => {
+test('a small model that fails: the prompt stands whole, nothing is started or let go', async ($, on) => {
   await world($, on, { answer: () => 'no json here' })
+  await say($, `Only plan this, change nothing until I approve. ${PROMPT}`)
+  expect((await stop($)).block).toBeUndefined()
+  const r = await compact($)
+  expect(r.messages!.map((m: any) => m.text).join()).toContain('Only plan this')
+})
+
+test('a compaction during the split carries what the split finds', async ($, on) => {
+  await world($, on)
   await say($, PROMPT)
-  expect((await stop($)).block).toContain('Fix the login bug. Rewrite')
+  const r = await compact($)
+  expect(r.messages!.map((m: any) => m.text).join()).toContain('#3 [open] Update the README.')
+})
+
+test('approving the plan in its own dialog is the go', async ($, on) => {
+  await world($, on, { answer: () => JSON.stringify({ goal: '', hold: true, go: [], requests: quotes.map(q => ({ quote: q, title: q })), changes: [] }) })
+  await say($, PROMPT)
+  expect((await stop($)).block).toBeUndefined()
+  await $.tool.call({ tool: 'ExitPlanMode', plan: 'x' } as never)
+  expect((await stop($)).block).toContain('#1')
+})
+
+test('dropping in the pane tells the assistant', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT)
+  await stop($)
+  const pane = await $.ui.mount({ plugin: 'aurora-pulse', component: 'Pane', requestId: 'aurora-contract', surface: 'desktop', props: { title: 'Requests', isFocused: false, bodyColumns: 50, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } } as never)
+  await pane.press({ key: 'open-3' })
+  await pane.press({ key: 'drop-3' })
+  await pane.unmount()
+  expect(seen.appended[seen.appended.length - 1]).toContain('took back #3')
 })
 
 test('a plan first: nothing is sent back until the go, then the forgotten ones are', async ($, on) => {
   let n = 0
-  const answers = [{ goal: '', hold: true, requests: quotes.map(q => ({ quote: q, title: q })), changes: [] }, { goal: '', hold: false, requests: [], changes: [] }]
+  const answers = [{ goal: '', hold: true, requests: quotes.map(q => ({ quote: q, title: q })), changes: [] }, { goal: '', hold: false, go: [1, 2, 3, 4], requests: [], changes: [] }]
   await world($, on, { answer: () => JSON.stringify(answers[Math.min(n++, 1)]) })
   await say($, PROMPT)
   expect((await stop($)).block).toBeUndefined()
@@ -131,6 +159,13 @@ test('a plan first: nothing is sent back until the go, then the forgotten ones a
   expect(held.messages!.map((m: any) => m.text).join()).toContain('Do not start them before the user approves')
   await say($, 'Go.')
   expect((await stop($)).block).toContain('#2')
+})
+
+test('one plain request makes no list and no return', async ($, on) => {
+  const seen = await world($, on, { answer: () => JSON.stringify({ goal: '', hold: false, go: [], requests: [{ quote: 'Fix the login bug.', title: 'Fix login' }], changes: [] }) })
+  await say($, `Fix the login bug. ${'It started last week and I am not sure why it happens. '.repeat(3)}`)
+  expect((await stop($)).block).toBeUndefined()
+  expect(seen.appended.length).toBe(0)
 })
 
 test('background programs, notices and short prompts cost nothing', async ($, on) => {

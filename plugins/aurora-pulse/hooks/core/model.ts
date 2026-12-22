@@ -36,21 +36,26 @@ export function addAsk(list: Ask[], ask: Ask, max = 50_000): Ask[] {
 
 const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+\S/gm
 
-/** A prompt worth splitting: long, several sentences, or already a list. */
+/** A prompt worth splitting: several sentences or commas, a list, or simply not short. Three jobs fit in 100 characters. */
 export function isCompound(text: string): boolean {
-  return squash(text).length >= 160 || squash(text).split(/[.!?;]\s+/).length >= 4 || (text.match(LIST_ITEM) ?? []).length >= 2
+  const t = squash(text)
+  return t.length >= 100 || t.split(/[.!?;]\s+/).length >= 3 || t.split(/[,،，、]/).length >= 3 || (text.match(LIST_ITEM) ?? []).length >= 2
 }
 
 /** What the small model answers for one prompt. */
 export type Extract = {
   goal?: string
-  /** The message says to wait for a go before carrying anything out. */
+  /** What this message asks for has to wait for the user's go. */
   hold?: boolean
+  /** Waiting requests this message approves. */
+  go?: number[]
+  /** Nobody read the message: it stands here whole, and is never a reason to send the assistant on. */
+  isGuess?: boolean
   requests: { quote: string; title: string }[]
   changes: { id: number; action: 'cancel' | 'replace' | 'amend'; quote: string; explicit: boolean; by?: number }[]
 }
 
-const norm = (t: string) => squash(t).toLowerCase().replace(/[«»"“”„]/g, '"').replace(/ё/g, 'е')
+const norm = (t: string) => squash(t).toLowerCase().replace(/[«»"“”„]/g, '"').replace(/[’‘ʼ`´]/g, "'").replace(/[‐‑‒–—−]/g, '-').replace(/…/g, '...').replace(/ё/g, 'е')
 
 /** Reads the model's JSON strictly: anything of the wrong shape is left out. */
 export function parseExtract(raw: string): Extract | undefined {
@@ -67,9 +72,9 @@ export function parseExtract(raw: string): Extract | undefined {
   return {
     goal: str(o.goal) || undefined,
     hold: o.hold === true,
+    go: Array.isArray(o.go) ? o.go.filter((n): n is number => typeof n === 'number') : [],
     requests: list(o.requests)
       .map(r => ({ quote: str(r.quote), title: cut(str(r.title) || str(r.quote), 90) }))
-      .filter(r => r.quote !== '')
       .slice(0, 30),
     changes: list(o.changes).flatMap(x => {
       const action = x.action
@@ -101,43 +106,106 @@ export function uncovered(text: string, quotes: string[]): string[] {
   })
 }
 
-/** Adds what one prompt asked for and applies what it changed. A quote that is not in the prompt is not trusted. */
-export function applyExtract(c: Contract, src: string, text: string, x: Extract, at: number): Contract {
+export const quotesOf = (x: Extract) => [...x.requests, ...x.changes].map(r => r.quote).filter(q => q !== '')
+
+/**
+ * Ties each quote to the prompt. One that is not there word for word becomes the sentence nearest to it;
+ * one that resembles nothing becomes empty. Positions stay, since `by` counts on them.
+ */
+export function ground(text: string, x: Extract): Extract {
   const body = norm(text)
-  const isReal = (q: string) => q !== '' && body.includes(norm(q))
+  const parts = text.split(/(?<=[.!?;])\s+|\n+/).map(squash).filter(Boolean)
+  const find = (q: string): string => {
+    if (q === '' || body.includes(norm(q))) return q
+    const w = [...words(q)]
+    if (w.length === 0) return ''
+    const score = (s: string) => {
+      const have = words(s)
+      return w.filter(k => have.has(k)).length / w.length
+    }
+    const best = parts.map(s => ({ s, n: score(s) })).sort((a, b) => b.n - a.n)[0]
+    return best && best.n >= 0.6 ? best.s : ''
+  }
+  return {
+    ...x,
+    requests: x.requests.map(r => ({ ...r, quote: find(r.quote) })),
+    // Not the user's exact words: ask before anything is taken back.
+    changes: x.changes.map(ch => {
+      const quote = find(ch.quote)
+      return { ...ch, quote, explicit: ch.explicit && quote === ch.quote }
+    }),
+  }
+}
+
+/** The user's go for these waiting requests, or for all: put off or not, each may be sent back once more. */
+export function release(c: Contract, ids?: number[]): Contract {
+  const isIt = (r: Request) => r.held === true && (ids === undefined || ids.includes(r.id))
+  if (!c.requests.some(isIt)) return c
+  const requests = c.requests.map(r =>
+    !isIt(r) ? r : r.status === 'open' || (r.status === 'deferred' && !r.accepted) ? { ...r, status: 'open' as const, note: undefined, nudged: false, held: undefined } : { ...r, held: undefined },
+  )
+  return bump(c, { requests, cards: pruneCards(c.cards, requests) })
+}
+
+/** Longest quote kept for one request; the whole message is saved apart. */
+const QUOTE = 4000
+const isClosed = (r: Request) => r.status === 'done' || r.status === 'dropped' || r.status === 'replaced'
+
+/** Keeps the contract within what the engine stores: the oldest finished requests leave first, open ones never. */
+export function fit(c: Contract, max = 80_000): Contract {
+  let size = JSON.stringify(c).length
+  if (size <= max) return c
+  const out = new Set<number>()
+  for (const r of c.requests) {
+    if (size <= max) break
+    if (!isClosed(r)) continue
+    out.add(r.id)
+    size -= JSON.stringify(r).length + 1
+  }
+  let next = { ...c, requests: c.requests.filter(r => !out.has(r.id)) }
+  if (size > max) next = { ...next, edits: {}, requests: next.requests.map(r => ({ ...r, quote: cut(r.quote, 600), amended: r.amended?.map(a => cut(a, 200)), files: r.files?.slice(0, 5) })) }
+  return next
+}
+
+/** Adds what one prompt asked for and applies what it changed. A quote that is not in the prompt is not trusted. */
+export function applyExtract(c: Contract, src: string, text: string, raw: Extract, at: number): Contract {
+  const x = ground(text, raw)
   let nextId = c.nextId
   const fresh: Request[] = []
+  const add = (id: number, quote: string, title: string) =>
+    fresh.push({ id, quote: cut(quote, QUOTE), title, src, status: 'open', createdAt: at, held: x.hold || undefined, nudged: x.isGuess || undefined })
   /** Position in the model's list -> the id it got. */
   const ids: (number | undefined)[] = x.requests.map(r => {
-    if (!isReal(r.quote) || fresh.some(f => norm(f.quote) === norm(r.quote))) return undefined
+    if (r.quote === '' || fresh.some(f => norm(f.quote) === norm(r.quote) && norm(f.title) === norm(r.title))) return undefined
     const id = nextId++
-    fresh.push({ id, quote: r.quote, title: r.title, src, status: 'open', createdAt: at })
+    add(id, r.quote, r.title)
     return id
   })
-  // The user's go releases what waited for it, put off or not, and each may be sent back once more.
-  const isReleased = c.isHeld === true && !x.hold
-  const waiting = isReleased
-    ? c.requests.map(r => (r.status === 'open' || (r.status === 'deferred' && !r.accepted) ? { ...r, status: 'open' as const, note: undefined, nudged: false } : r))
-    : c.requests
-  let requests = [...waiting, ...fresh]
+  let requests = [...release(c, x.go ?? []).requests, ...fresh]
   const cards = [...c.cards]
   const patch = (id: number, p: Partial<Request>) => (requests = requests.map(r => (r.id === id ? { ...r, ...p } : r)))
   for (const ch of x.changes) {
     const old = c.requests.find(r => r.id === ch.id)
-    if (!old || !isReal(ch.quote) || !outstanding(c).includes(old)) continue
+    if (!old || ch.quote === '' || !outstanding(c).includes(old)) continue
     if (ch.action === 'amend') {
-      patch(old.id, { amended: [...(old.amended ?? []), ch.quote], status: 'open', nudged: false, accepted: false })
+      patch(old.id, { amended: [...(old.amended ?? []), cut(ch.quote, 1000)].slice(-5), status: 'open', nudged: false, accepted: false })
       continue
     }
-    const by = ch.action === 'replace' && ch.by !== undefined ? ids[ch.by] : undefined
+    let by = ch.action === 'replace' && ch.by !== undefined ? ids[ch.by] : undefined
+    if (ch.action === 'replace' && by === undefined) {
+      // The model named no new request: the user's words become one, so the wish is not lost with the old.
+      by = nextId++
+      add(by, ch.quote, cut(ch.quote, 90))
+      requests = [...requests, fresh[fresh.length - 1]!]
+    }
     if (ch.explicit) patch(old.id, by !== undefined ? { status: 'replaced', replacedBy: by } : { status: 'dropped', note: ch.quote })
     // Not said outright: the old one stays until the user answers.
     else if (!cards.some(k => k.kind === 'conflict' && k.old === old.id)) cards.push({ kind: 'conflict', old: old.id, fresh: by, quote: ch.quote })
   }
   const missed = isCompound(text)
-    ? uncovered(text, [...x.requests.map(r => r.quote), ...x.changes.map(r => r.quote)]).map(t => ({ src, text: t }))
+    ? uncovered(text, quotesOf(x)).map(t => ({ src, text: t }))
     : c.missed
-  return bump(c, { nextId, requests, cards: pruneCards(cards, requests), missed: missed.slice(0, 12), isHeld: x.hold === true, goal: x.goal ? cut(x.goal, 300) : c.goal })
+  return bump(c, { nextId, requests, cards: pruneCards(cards, requests), missed: missed.slice(0, 12), goal: x.goal ? cut(x.goal, 300) : c.goal })
 }
 
 function pruneCards(cards: Card[], requests: Request[]): Card[] {
@@ -193,7 +261,8 @@ export function applyUpdate(c: Contract, u: Update, at: number): { contract: Con
       ...r,
       status: x.status,
       note: x.note ? cut(squash(x.note), 400) : r.note,
-      files: files?.slice(0, 40),
+      files: files?.slice(0, 20).map(f => f.slice(0, 300)),
+      held: x.status === 'done' ? undefined : r.held,
       doneAt: x.status === 'done' ? at : undefined,
       checkedBy: x.status === 'done' ? proof(c, r, files) : undefined,
     }
@@ -225,7 +294,7 @@ export function applyUpdate(c: Contract, u: Update, at: number): { contract: Con
 
 /** A file changed: what was checked before that is no longer. */
 export function noteEdit(c: Contract, path: string, at: number): Contract {
-  const edits = Object.fromEntries(Object.entries({ ...c.edits, [path]: at }).sort((a, b) => b[1] - a[1]).slice(0, 200))
+  const edits = Object.fromEntries(Object.entries({ ...c.edits, [path]: at }).sort((a, b) => b[1] - a[1]).slice(0, 100))
   const requests = c.requests.map(r => (r.checkedBy && r.files?.some(f => isSame(path, f)) ? { ...r, checkedBy: undefined } : r))
   return { ...c, edits, requests }
 }
@@ -236,13 +305,25 @@ export function noteCheck(c: Contract, command: string, at: number): Contract {
   return { ...next, requests: c.requests.map(r => (r.status === 'done' ? { ...r, checkedBy: proof(next, r, r.files) ?? r.checkedBy } : r)) }
 }
 
-const CHECK = /\b(tests?|pytest|vitest|jest|lint|eslint|tsc|typecheck|type-check|clippy|build|xcodebuild|validate)\b/i
+/** The start of a command that checks the work, past `cd`, variables and runners. */
+const CHECK = new RegExp(
+  `^(?:\\w+=\\S*\\s+)*(?:(?:npx|bunx|uv run|poetry run|pnpm exec|time)\\s+(?:-\\S+\\s+)*)?(?:${[
+    '(?:npm|pnpm|yarn|bun)\\s+(?:-\\S+\\s+)*(?:run\\s+)?[\\w:-]*(?:test|lint|typecheck|type-check|check|build|validate)[\\w:-]*',
+    '(?:\\S*/)?(?:pytest|vitest|jest|eslint|tsc|tox|mypy|rspec|phpunit|xcodebuild|ctest)',
+    'ruff\\s+check',
+    'python3?\\s+-m\\s+(?:pytest|unittest|mypy)',
+    '(?:cargo|go|swift|deno|dotnet|mvn|make|\\S*gradlew?|claude\\s+plugin)\\s+(?:test|nextest|clippy|check|vet|lint|build|verify|validate)',
+    'node\\s+--test',
+    '(?:(?:node|python3?|bash|sh|bun|deno run)\\s+|\\./)\\S*(?:test|check|lint)\\S*',
+  ].join('|')})(?=\\s|$)`,
+)
+const isCheck = (command: string) => command.split(/&&|\|\||[;|\n]/).some(s => CHECK.test(s.trim()))
 const BROKEN = /\b[1-9]\d* (?:failed|failing|failures?|errors?)\b|^error[:[]/im
 const BROKEN_CAPS = /\bFAILED\b/
 
 /** A command that checks the work, whose output shows no failure (a pipe can hide the exit code). */
 export function isPassedCheck(command: string, output: string, isError: boolean): boolean {
-  return !isError && CHECK.test(command) && !BROKEN.test(output) && !BROKEN_CAPS.test(output)
+  return !isError && isCheck(command) && !BROKEN.test(output) && !BROKEN_CAPS.test(output)
 }
 
 /** The user's own changes, from a button. */
@@ -288,8 +369,8 @@ export const isAsking = (text: string) => /[?？]\s*[)*_"»”`]*\s*$/.test(text
  * Never while it waits for the user or for background work.
  */
 export function gate(c: Contract, f: StopFacts): { ids: number[]; text: string } | undefined {
-  if (c.isHeld || f.background > 0 || f.mode === 'plan' || isAsking(f.lastText)) return undefined
-  const left = c.requests.filter(r => r.status === 'open' && !r.nudged)
+  if (f.background > 0 || f.mode === 'plan' || isAsking(f.lastText)) return undefined
+  const left = c.requests.filter(r => r.status === 'open' && !r.nudged && !r.held)
   if (left.length === 0) return undefined
   return {
     ids: left.map(r => r.id),
@@ -308,11 +389,27 @@ export function briefing(c: Contract, src: string): string | undefined {
   const mine = c.requests.filter(r => r.src === src && r.status === 'open')
   if (mine.length === 0) return undefined
   return [
-    'The user\'s last message holds these requests:',
+    '[Aurora request list] The user\'s last message holds these requests:',
     ...mine.map(r => `#${r.id} ${r.title}`),
-    c.isHeld ? 'The user wants to approve first: carry none of it out until they say go. Nothing needs recording before that.' : '',
+    mine.some(r => r.held) ? 'The user wants to approve first: carry none of it out until they say go. Nothing needs recording before that.' : '',
     'Their message stays the authority; this list only tracks it. Record each outcome with the contract tool as you finish it, along with decisions and approaches that failed. Leave none out silently.',
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+type Task = { type: string; command?: string }
+const SERVER = /\b(?:dev|serve|server|start|watch|preview|tail\s+-f|http\.server)\b|--watch/
+/** Background work the session is waiting for. A dev server or a monitor may run all day and ends nothing. */
+export const awaited = (tasks: readonly Task[]) => tasks.filter(t => t.type !== 'monitor' && !(t.type === 'shell' && SERVER.test(t.command ?? ''))).length
+
+/** What the assistant is told when the user settles a request with a button. */
+export function notice(c: Contract, x: Choice): string | undefined {
+  if (x.do === 'track' || x.do === 'accept' || x.do === 'keep') return undefined
+  const r = c.requests.find(q => q.id === x.id)
+  if (!r) return undefined
+  const name = `#${r.id} "${r.title}"`
+  if (r.status === 'replaced') return `[Aurora note] The user replaced ${name} with #${r.replacedBy}. Do not do ${name}.`
+  if (r.status === 'dropped') return `[Aurora note] The user took back ${name}. Do not do it.`
+  return x.do === 'finish' ? `[Aurora note] The user marked ${name} as done.` : `[Aurora note] The user reopened ${name}. It counts as not finished.`
 }

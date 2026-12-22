@@ -55,7 +55,11 @@ export function handoff({ contract: c, asks, kept = '', transcript, budget = 50_
   ]
   if (c.goal) out.push(`\nGoal: ${c.goal}`)
   if (c.next) out.push(`Next step: ${c.next}`)
-  out.push(left.length > 0 ? `\n${c.isHeld ? `Requests waiting for the user's go (${left.length}). Do not start them before the user approves:` : `Requests still open (${left.length}). Finish them or say why not:`}\n${left.map(line).join('\n')}` : '\nNo tracked request is open.')
+  const ready = left.filter(r => !r.held)
+  const held = left.filter(r => r.held)
+  if (left.length === 0) out.push('\nNo tracked request is open.')
+  if (ready.length > 0) out.push(`\nRequests still open (${ready.length}). Finish them or say why not:\n${ready.map(line).join('\n')}`)
+  if (held.length > 0) out.push(`\nRequests waiting for the user's go (${held.length}). Do not start them before the user approves:\n${held.map(line).join('\n')}`)
   if (done.length > 0) out.push(`\nFinished, do not redo:\n${done.slice(-25).map(r => `#${r.id} ${r.title}${r.checkedBy ? ` (check passed: ${r.checkedBy})` : ' (reported, not checked)'}`).join('\n')}`)
   if (gone.length > 0) out.push(`\nTaken back by the user, do not resume:\n${gone.slice(-15).map(r => `#${r.id} ${r.title}${r.replacedBy ? ` (replaced by #${r.replacedBy})` : ''}`).join('\n')}`)
   const dec = activeDecisions(c)
@@ -63,7 +67,8 @@ export function handoff({ contract: c, asks, kept = '', transcript, budget = 50_
   if (c.failed.length > 0) out.push(`\nTried and failed:\n${c.failed.map(f => `- ${f.tried}${f.why ? `: ${f.why}` : ''}`).join('\n')}`)
 
   const have = flat(kept)
-  let room = budget
+  // The whole has to fit one stored value.
+  let room = Math.min(budget, Math.max(0, 90_000 - out.join('\n').length))
   const mine: string[] = []
   let skipped = 0
   for (const a of [...asks].reverse()) {

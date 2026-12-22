@@ -11,7 +11,7 @@ A shared marketplace of Claude Code mods. Add yours under `plugins/<name>/` and 
 
 ### aurora-pulse: what it sends and keeps
 
-- A prompt that holds several requests, and any prompt written while a request is open, is read by Haiku on your own Claude account. This counts toward your usage.
+- A prompt of 100 characters, three sentences or a list, and any prompt written while a request is open, is read by Haiku on your own Claude account. This counts toward your usage.
 - Your messages and the request list are kept with the session and go away with `/clear`. Compaction sizes, context growth and past forecasts are kept across sessions, on your computer.
 - Background programs (`claude -p`, the SDK) keep no request list. `AURORA_CONTRACT=0` turns the list off, `AURORA_CONTRACT=1` turns it on everywhere.
 

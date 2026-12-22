@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { handoff, markOf, missingFrom } from '../hooks/core/handoff.ts'
-import { addAsk, applyExtract, applyUpdate, briefing, choose, emptyContract, gate, isAsking, isCompound, isPassedCheck, markNudged, noteCheck, noteEdit, outstanding, parseExtract, uncovered } from '../hooks/core/model.ts'
+import { addAsk, applyExtract, applyUpdate, awaited, briefing, choose, emptyContract, fit, gate, isAsking, isCompound, isPassedCheck, markNudged, noteCheck, noteEdit, outstanding, parseExtract, release, uncovered } from '../hooks/core/model.ts'
 
 const SEVEN = 'Fix the login bug. Install the design skill. Rewrite the warning texts. Update the README. Add a dark theme. Speed up the tests. Bump the version.'
 const quotes = SEVEN.split(/(?<=\.)\s/)
@@ -123,7 +123,7 @@ test('short prompts are not split; long ones and lists are', () => {
 
 test('a broken answer of the small model is refused, odd fields are left out', () => {
   expect(parseExtract('sorry')).toBeUndefined()
-  expect(parseExtract('{"requests":[{"quote":5},{"quote":"a b"}],"changes":[{"id":"x"}]}')).toMatchObject({ requests: [{ quote: 'a b', title: 'a b' }], changes: [] })
+  expect(parseExtract('{"requests":[{"quote":5},{"quote":"a b"}],"changes":[{"id":"x"}]}')).toMatchObject({ requests: [{ quote: '' }, { quote: 'a b', title: 'a b' }], changes: [] })
 })
 
 test('old messages leave first; the briefing names only its own prompt', () => {
@@ -131,4 +131,47 @@ test('old messages leave first; the briefing names only its own prompt', () => {
   expect(list.map(a => a.id)).toEqual(['2'])
   expect(briefing(seven(), 'm1')).toContain('#7')
   expect(briefing(seven(), 'm2')).toBeUndefined()
+})
+
+const read1 = (text: string, x: object, c = emptyContract()) => applyExtract(c, 'm', text, { requests: [], changes: [], ...x }, 1)
+
+test('a quote the model tidied up still counts, and two outcomes of one sentence are two', () => {
+  const c = read1('Don’t forget to rewrite the warning texts — all of them. Update README and CHANGELOG.', {
+    requests: [
+      { quote: "Don't forget to rewrite the warning texts - all of them.", title: 'Rewrite warnings' },
+      { quote: 'Rewrite all the warning texts', title: 'Texts again' },
+      { quote: 'Update README and CHANGELOG.', title: 'Update README' },
+      { quote: 'Update README and CHANGELOG.', title: 'Update CHANGELOG' },
+    ],
+  })
+  expect(c.requests.map(r => r.title)).toEqual(['Rewrite warnings', 'Texts again', 'Update README', 'Update CHANGELOG'])
+})
+
+test('a replacement the model did not list becomes a request of its own', () => {
+  const a = read1('Fix the login bug.', { requests: [{ quote: 'Fix the login bug.', title: 'Login' }] })
+  const b = read1('Instead of the login bug, fix the signup page.', { changes: [{ id: 1, action: 'replace', quote: 'Instead of the login bug, fix the signup page.', explicit: true }] }, a)
+  expect(b.requests.map(r => r.status)).toEqual(['replaced', 'open'])
+  expect(b.requests[0]!.replacedBy).toBe(b.requests[1]!.id)
+})
+
+test('a go frees only what it names; new work beside a held plan is not held', () => {
+  const text = 'Paint it red. Paint it blue.'
+  const a = read1(text, { hold: true, requests: [{ quote: 'Paint it red.', title: 'red' }, { quote: 'Paint it blue.', title: 'blue' }] })
+  const b = read1('Meanwhile fix the typo.', { requests: [{ quote: 'Meanwhile fix the typo.', title: 'typo' }] }, a)
+  expect(gate(b, { lastText: 'Done.', background: 0 })!.ids).toEqual([3])
+  expect(gate(release(b, [1]), { lastText: 'Done.', background: 0 })!.ids).toEqual([1, 3])
+})
+
+test('commands that only name a test check nothing; a dev server is not waited for', () => {
+  for (const c of ['git add tests/a.ts', 'ls tests', 'cat src/build/x.ts', 'npm install jest']) expect(isPassedCheck(c, '', false)).toBe(false)
+  for (const c of ['npm test', 'cd app && pnpm run test:unit', 'CI=1 npx vitest run', 'cargo test --all', 'python -m pytest tests', 'claude plugin test .', 'npx tsc -p .']) expect(isPassedCheck(c, 'ok', false)).toBe(true)
+  expect(awaited([{ type: 'shell', command: 'npm run dev' }, { type: 'monitor' }])).toBe(0)
+  expect(awaited([{ type: 'subagent' }, { type: 'shell', command: 'npm test' }])).toBe(2)
+})
+
+test('the contract stays within what can be stored, open requests kept', () => {
+  const requests = Array.from({ length: 400 }, (_, i) => ({ id: i + 1, quote: 'q'.repeat(400), title: `t${i}`, src: 'm', status: i % 40 === 0 ? ('open' as const) : ('done' as const), createdAt: 1 }))
+  const c = fit({ ...emptyContract(), requests })
+  expect(JSON.stringify(c).length <= 80_000).toBe(true)
+  expect(c.requests.filter(r => r.status === 'open').length).toBe(10)
 })

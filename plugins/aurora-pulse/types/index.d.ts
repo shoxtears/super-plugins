@@ -84,6 +84,8 @@ export type Request = {
   amended?: string[]
   /** The request that took its place. */
   replacedBy?: number
+  /** The user wants a plan or an answer first: not to be carried out until they say go. */
+  held?: boolean
   /** Already sent back once for this one. */
   nudged?: boolean
   /** The user saw it was deferred and is fine with that. */
@@ -108,8 +110,6 @@ export type Contract = {
   cards: Card[]
   /** Phrases of the last long prompt that became no request. */
   missed: { src: string; text: string }[]
-  /** The user wants a plan or an answer first: nothing is carried out until they say go. */
-  isHeld?: boolean
   /** When each file was last edited. */
   edits: Record<string, number>
   lastCheck?: { command: string; at: number }

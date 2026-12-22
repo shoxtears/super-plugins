@@ -30,7 +30,7 @@ export function headline(x: {
   const left = outstanding(c)
   if (carry?.state === 'failed') return { tone: 'bad', title: 'Open requests may be missing after compacting', detail: `${n(carry.open, 'request')} not confirmed in the new context`, actions: ['repair', 'handoff'] }
   // Put off because it waits for the go: nothing to ask about.
-  const card = c.cards.find(k => !(c.isHeld && k.kind === 'deferred'))
+  const card = c.cards.find(k => !(k.kind === 'deferred' && c.requests.find(r => r.id === k.id)?.held))
   // While it works, a question can wait; nothing is dropped meanwhile.
   if (card && !x.isWorking) {
     if (card.kind === 'conflict') {
@@ -48,10 +48,12 @@ export function headline(x: {
     return { tone: 'good', title: `Compacted, ${sizes}`, detail: carry.open > 0 ? `${n(carry.open, 'open request')} carried over` : 'your messages and decisions carried over', actions: carry.open > 0 ? ['handoff', 'continue'] : ['handoff'] }
   }
   const all = batch(c)
-  const pending = left.filter(r => !r.accepted)
+  const wanted = left.filter(r => !r.accepted)
+  const ready = wanted.filter(r => !r.held)
+  const pending = ready.length > 0 ? ready : wanted
   if (!x.isWorking && pending.length > 0) {
     const first = pending[0]!
-    if (c.isHeld) return { tone: 'plain', title: `${n(pending.length, 'request')} ${pending.length === 1 ? 'waits' : 'wait'} for your go`, detail: first.title, actions: ['review', 'continue'] }
+    if (ready.length === 0) return { tone: 'plain', title: `${n(pending.length, 'request')} ${pending.length === 1 ? 'waits' : 'wait'} for your go`, detail: first.title, actions: ['review', 'continue'] }
     return { tone: 'now', title: `${pending.length} of ${n(all.length, 'request')} left`, detail: `${first.title}${first.note ? ` (${first.note})` : ''}`, actions: ['review', 'continue'] }
   }
   if (x.compactWhy) return { tone: 'now', title: 'Good time to compact', detail: x.compactWhy, actions: all.length > 0 ? ['review'] : [] }
