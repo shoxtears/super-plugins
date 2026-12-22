@@ -1,0 +1,180 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+const T = Date.parse('2026-12-22T10:00:00Z')
+const PROMPT = 'Fix the login bug. Rewrite the warning texts. Update the README. Bump the version.'
+const quotes = PROMPT.split(/(?<=\.)\s/)
+const BAND = { plugin: 'aurora-pulse', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 120, scroll: { offset: 0, bodyRows: 12 } } } as const
+
+type World = { tokens?: number; answer?: () => string; env?: Record<string, string>; rows?: unknown[]; mayAppend?: boolean }
+
+/** The engine beneath the mod, answering from memory; what the mod sent it is collected. */
+async function world($: any, on: any, w: World = {}) {
+  const seen = { appended: [] as string[], submitted: [] as string[], asked: 0, compactArgs: [] as (string | undefined)[], rows: (w.rows ?? []) as any[] }
+  mock.store(on, {})
+  mock.clock(on, { now: T })
+  mock.env(on, w.env ?? { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
+  on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__aurora-pulse__${e.name}` } }))
+  on('session.model', () => ({ value: 'claude-opus-5-6' }))
+  on('session.messages', () => ({ value: seen.rows }))
+  on('session.usage', () => ({ value: { rateLimits: [], context: { tokens: w.tokens ?? 50_000, window: 1_000_000, percent: 5 }, cost: { usd: 1 } } }))
+  on('agent.list', () => ({ value: [] }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('model.complete', () => {
+    seen.asked++
+    return { value: { isAnswered: true, text: w.answer?.() ?? JSON.stringify({ goal: '', requests: quotes.map(q => ({ quote: q, title: q })), changes: [] }), usage: {} } }
+  })
+  on('session.append', (_: any, e: any, next: any) => {
+    if (w.mayAppend === false) return { deny: 'no' }
+    seen.appended.push(e.message.content.map((b: any) => b.text).join(''))
+    return next(e)
+  })
+  on('prompt.submit', (_: any, e: any) => {
+    if (e.origin?.kind === 'plugin') seen.submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('tool.call', () => ({ result: {}, text: '' }))
+  on('classic.Stop', () => ({}))
+  on('session.compact', (_: any, e: any) => {
+    seen.compactArgs.push(e.instructions)
+    return { messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }], tokensBefore: 240_000, tokensAfter: 28_000 }
+  })
+  on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box key="below" />
+  })
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+  return seen
+}
+const say = ($: any, text: string, kind = 'composer') => $.prompt.submit({ text, wait: false, origin: { kind } })
+const compact = ($: any, instructions?: string) => $.session.compact({ trigger: 'manual', instructions, messages: [{ role: 'user', text: PROMPT, toolUses: [] }] })
+const stop = ($: any, last = 'All set.') => $.classic.Stop({ stop_hook_active: false, last_assistant_message: last, background_tasks: [], transcript_path: '/t.jsonl', session_id: 's', cwd: '/w', permission_mode: 'default' })
+const report = ($: any, input: object) => $.tool.call({ tool: 'mcp__aurora-pulse__contract', ...input })
+
+test('a prompt of four requests: listed to the assistant, returned once for the two it skipped', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT)
+  await report($, { updates: [{ id: 1, status: 'done' }, { id: 4, status: 'done' }] })
+  expect(seen.appended[0]).toContain('#3 Update the README.')
+  const r = await stop($)
+  expect(r.block).toContain('#2')
+  expect(r.block).toContain('#3')
+  expect(r.block).not.toContain('#4')
+  expect((await stop($)).block).toBeUndefined()
+})
+
+test('a compaction carries every open request and the exact words, by whatever route', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT)
+  await stop($)
+  const r = await compact($, 'the login part')
+  expect(seen.compactArgs[0]).toContain('the login part')
+  expect(seen.compactArgs[0]).toContain('Decisions')
+  const text = r.messages!.map((m: any) => m.text).join('\n')
+  for (const q of quotes) expect(text).toContain(q)
+  expect(text).toContain(`<message>\n${PROMPT}`)
+  expect(text).toContain('/t.jsonl')
+})
+
+test('requests missing after a compaction are put back before the next request', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT)
+  await stop($)
+  await compact($)
+  seen.rows = [{ role: 'user', text: 'SUMMARY', toolUses: [] }]
+  const before = seen.appended.length
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  expect(seen.appended.length).toBe(before + 1)
+  expect(seen.appended[before]).toContain('Update the README.')
+})
+
+test('nothing is added again when the contract is there', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT)
+  await stop($)
+  const r = await compact($)
+  seen.rows = [...r.messages!]
+  const before = seen.appended.length
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  expect(seen.appended.length).toBe(before)
+})
+
+test('when they cannot be put back, the band says so and offers it', async ($, on) => {
+  const seen = await world($, on, { mayAppend: false })
+  await say($, PROMPT)
+  await stop($)
+  await compact($)
+  seen.rows = [{ role: 'user', text: 'SUMMARY', toolUses: [] }]
+  await $.turn.start({ text: 'go on', turnId: 't2' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect(await ui.find({ key: 'do-repair' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a small model that fails leaves the long prompt as one request, and the turn unharmed', async ($, on) => {
+  await world($, on, { answer: () => 'no json here' })
+  await say($, PROMPT)
+  expect((await stop($)).block).toContain('Fix the login bug. Rewrite')
+})
+
+test('a plan first: nothing is sent back until the go, then the forgotten ones are', async ($, on) => {
+  let n = 0
+  const answers = [{ goal: '', hold: true, requests: quotes.map(q => ({ quote: q, title: q })), changes: [] }, { goal: '', hold: false, requests: [], changes: [] }]
+  await world($, on, { answer: () => JSON.stringify(answers[Math.min(n++, 1)]) })
+  await say($, PROMPT)
+  expect((await stop($)).block).toBeUndefined()
+  await report($, { updates: [{ id: 2, status: 'deferred', note: 'waiting for the go' }] })
+  const held = await compact($)
+  expect(held.messages!.map((m: any) => m.text).join()).toContain('Do not start them before the user approves')
+  await say($, 'Go.')
+  expect((await stop($)).block).toContain('#2')
+})
+
+test('background programs, notices and short prompts cost nothing', async ($, on) => {
+  const seen = await world($, on)
+  await say($, PROMPT, 'task-notification')
+  await say($, 'ok, go')
+  expect(seen.asked).toBe(0)
+})
+
+test('a program run without a person keeps no contract', async ($, on) => {
+  const seen = await world($, on, { env: { CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' } })
+  await say($, PROMPT)
+  expect(seen.asked).toBe(0)
+  expect((await stop($)).block).toBeUndefined()
+  const r = await compact($, 'x')
+  expect(seen.compactArgs[0]).toBe('x')
+  expect(r.messages!.length).toBe(1)
+})
+
+for (const surface of ['desktop', 'mobile', 'terminal'] as const) {
+  test(`${surface}: the compact button waits for 150k; what is left leads the line and the pane`, async ($, on) => {
+    const seen = await world($, on, { tokens: 160_000 })
+    let ui = await $.ui.mount({ ...BAND, surface } as never)
+    expect(await ui.find({ key: 'compact' })).toBeDefined()
+    await ui.unmount()
+    await say($, PROMPT)
+    await stop($)
+    ui = await $.ui.mount({ ...BAND, surface } as never)
+    expect(await ui.find({ type: 'Text', text: /4 of 4 requests left/ })).toBeDefined()
+    await ui.press({ key: 'do-continue' })
+    await ui.unmount()
+    expect(seen.submitted[0]).toContain('#2')
+    const pane = await $.ui.mount({ plugin: 'aurora-pulse', component: 'Pane', requestId: 'aurora-contract', surface, props: { title: 'Requests', isFocused: false, bodyColumns: 50, placement: 'dock', scroll: { offset: 0, bodyRows: 30 }, view: {} } } as never)
+    await pane.press({ key: 'open-3' })
+    await pane.press({ key: 'drop-3' })
+    expect(await pane.find({ type: 'Text', text: /Left \(3\)/ })).toBeDefined()
+    await pane.unmount()
+  })
+}
+
+test('under 150k with nothing asked, the band stays bare', async ($, on) => {
+  await world($, on, { tokens: 120_000 })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect(await ui.find({ key: 'compact' })).toBeUndefined()
+  expect(await ui.find({ key: 'line' })).toBeUndefined()
+  await ui.unmount()
+})

@@ -13,7 +13,7 @@
     {
       "name": "aurora-pulse",
       "source": "./plugins/aurora-pulse",
-      "description": "Usage row above the prompt: 5h/7d limits with forecast, context, cache, cost, live \"what Claude is doing\", and smart compaction advice with a one-press focused /compact"
+      "description": "Keeps every request you make until it is finished, carries requests, decisions and your exact words through each compaction, and shows limits, context, cache and cost above the prompt"
     }
   ]
 }

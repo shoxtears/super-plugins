@@ -117,11 +117,16 @@ ${tail}
 }
 
 /** The compaction under way: the advice card's place, with a turning arc, a sweeping sheen and the time. */
-export function compactingSvg(phase: 'queued' | 'running', elapsed: string, width: number): string {
+export function compactingSvg(phase: 'queued' | 'running', elapsed: string, width: number, ms = 0, expectedMs = 45_000, open = 0): string {
   const H = 30
   const c = '#7fd8c8'
-  const head = phase === 'running' ? 'Compacting' : 'Compact queued'
-  const sub = phase === 'running' ? 'summarizing the conversation' : 'starts when this turn ends'
+  const head = phase === 'running' ? 'Compacting' : 'Compact is queued'
+  const kept = open > 0 ? `${open} open ${open === 1 ? 'request' : 'requests'} and your messages are saved` : 'your messages are saved word for word'
+  const isSlim = width < 560
+  const sub = phase === 'running' ? (isSlim ? (open > 0 ? `${open} open saved` : 'messages saved') : kept) : 'starts when this turn ends'
+  // Slows down toward the end instead of claiming a finish it cannot know.
+  const share = phase === 'running' ? 1 - Math.exp((-1.6 * ms) / Math.max(1000, expectedMs)) : 0
+  const time = phase === 'running' ? `${elapsed} of about ${Math.round(expectedMs / 1000)}s` : elapsed
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${H}" width="${width}" height="${H}">
 <defs>
   <linearGradient id="cpb" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${c}" stop-opacity=".16"/><stop offset="1" stop-color="${c}" stop-opacity=".05"/></linearGradient>
@@ -129,6 +134,7 @@ export function compactingSvg(phase: 'queued' | 'running', elapsed: string, widt
   <clipPath id="cpc"><rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8"/></clipPath>
 </defs>
 <rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="url(#cpb)"/>
+<g clip-path="url(#cpc)"><rect x="0" y="${H - 3}" width="${(share * width).toFixed(1)}" height="3" fill="${c}" opacity=".7"/></g>
 <g clip-path="url(#cpc)"><rect x="-160" y="0" width="160" height="${H}" fill="url(#cps)">${
     phase === 'running' ? `<animate attributeName="x" from="-160" to="${width}" dur="1.8s" repeatCount="indefinite"/>` : ''
   }</rect></g>
@@ -140,27 +146,7 @@ export function compactingSvg(phase: 'queued' | 'running', elapsed: string, widt
   </path>
 </g>
 <text x="32" y="19.5" ${FONT} font-size="12"><tspan font-weight="600" fill="${c}">${head}</tspan><tspan dx="8" fill="#c9d6dd">${sub}</tspan></text>
-<text x="${width - 12}" y="19.5" text-anchor="end" ${FONT} font-size="12" fill="${MUTED}">${esc(elapsed)}</text>
+<text x="${width - 12}" y="19.5" text-anchor="end" ${FONT} font-size="12" fill="${MUTED}">${esc(time)}</text>
 </svg>`
 }
 
-/** The compaction advice as a small callout card: tinted, a breathing edge, an icon, a headline and the reason. */
-export function adviceSvg(text: string, level: 'tip' | 'now' | 'urgent', width: number): string {
-  const c = level === 'urgent' ? '#ff6b5e' : level === 'now' ? '#f2b34c' : '#7fd8c8'
-  const head = level === 'urgent' ? 'Compact now' : level === 'now' ? 'Good moment to compact' : 'Compact soon'
-  const H = 30
-  const breathe = level === 'tip' ? '' : `<style>.edge { animation: br 2.6s ease-in-out infinite; } @keyframes br { 50% { stroke-opacity: .25 } }</style>`
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${H}" width="${width}" height="${H}">
-${breathe}
-<defs>
-  <linearGradient id="adv" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="${c}" stop-opacity=".2"/><stop offset="1" stop-color="${c}" stop-opacity=".04"/></linearGradient>
-  <clipPath id="ac"><rect x="0" y="0" width="${width - 10}" height="${H}"/></clipPath>
-</defs>
-<rect x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="url(#adv)"/>
-<rect class="edge" x=".5" y=".5" width="${width - 1}" height="${H - 1}" rx="8" fill="none" stroke="${c}" stroke-opacity=".55"/>
-<g transform="translate(10 8)" fill="none" stroke="${c}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M1 3h12M1 11h12"/><path d="M7 0v4.5M5 2.5l2 2 2-2"/><path d="M7 14V9.5M5 11.5l2-2 2 2"/>
-</g>
-<text x="32" y="19.5" ${FONT} font-size="12" clip-path="url(#ac)"><tspan font-weight="600" fill="${c}">${esc(head)}</tspan><tspan dx="8" fill="#c9d6dd">${esc(text)}</tspan></text>
-</svg>`
-}

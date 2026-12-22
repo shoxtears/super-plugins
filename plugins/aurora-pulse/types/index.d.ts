@@ -64,6 +64,63 @@ export type Compacted = { at: number; before?: number; after?: number; turnsAt: 
 /** The main loop's model and effort, as the last request named them. */
 export type Vibe = { model?: string; effort?: string | number }
 
+export type Status = 'open' | 'blocked' | 'deferred' | 'done' | 'dropped' | 'replaced'
+
+export type Request = {
+  id: number
+  /** The user's own words. */
+  quote: string
+  title: string
+  /** The message it came from. */
+  src: string
+  status: Status
+  /** Why it is blocked or deferred, or what came out of it. */
+  note?: string
+  /** Files the work touched, as the assistant named them. */
+  files?: string[]
+  /** The check that passed after the last edit of those files. */
+  checkedBy?: string
+  /** Later words of the user that change it. */
+  amended?: string[]
+  /** The request that took its place. */
+  replacedBy?: number
+  /** Already sent back once for this one. */
+  nudged?: boolean
+  /** The user saw it was deferred and is fine with that. */
+  accepted?: boolean
+  createdAt: number
+  doneAt?: number
+}
+
+export type Decision = { id: number; what: string; why: string; replacedBy?: number }
+export type Failed = { tried: string; why: string }
+/** `fresh` is absent when the user cancels rather than replaces. */
+export type Card = { kind: 'conflict'; old: number; fresh?: number; quote: string } | { kind: 'deferred'; id: number }
+
+export type Contract = {
+  rev: number
+  nextId: number
+  goal?: string
+  next?: string
+  requests: Request[]
+  decisions: Decision[]
+  failed: Failed[]
+  cards: Card[]
+  /** Phrases of the last long prompt that became no request. */
+  missed: { src: string; text: string }[]
+  /** The user wants a plan or an answer first: nothing is carried out until they say go. */
+  isHeld?: boolean
+  /** When each file was last edited. */
+  edits: Record<string, number>
+  lastCheck?: { command: string; at: number }
+}
+
+/** One message of the user, word for word. */
+export type Ask = { id: string; text: string; at: number }
+
+/** A finished compaction and whether the requests were found in the new context. */
+export type Carry = { at: number; before?: number; after?: number; open: number; state: 'pending' | 'ok' | 'failed' }
+
 declare module 'claude-code' {
   interface PluginState {
     'aurora-pulse': {
@@ -81,6 +138,16 @@ declare module 'claude-code' {
       agents: Record<string, AgentRow>
       /** A compaction asked for or under way: the band shows its progress instead of the advice. */
       compacting: Compacting | null
+      /** What the user asked for and what became of it; kept with the conversation. */
+      contract: Shaped<Contract>
+      /** The user's messages, word for word; kept with the conversation. */
+      asks: Shaped<Ask[]>
+      /** The last compaction's hand-over, until the next turn. */
+      carry: Carry | null
+      /** The text last attached to a compaction. */
+      handoff: string
+      /** The pane: the request opened, and whether the handoff shows instead of the list. */
+      paneView: { open: number | null; showHandoff: boolean }
     }
   }
 }

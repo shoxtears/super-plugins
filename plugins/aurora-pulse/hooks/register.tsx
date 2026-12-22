@@ -1,19 +1,22 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, AgentRow, Cache, Compacted, Compacting, Live, Sample, TurnRow, Vibe, Window } from '../types'
+import type { Activity, AgentRow, Cache, Carry, Compacted, Compacting, Live, Sample, TurnRow, Vibe, Window } from '../types'
 import {
   HOUR,
   MIN,
+  addGuess,
   addSample,
   cacheState,
   clockAt,
   compactAdvice,
+  compactGuess,
   crossed,
   dur,
   exhausted,
   foldPeaks,
   forecast,
+  guessError,
   hitRate,
   learn,
   pastStats,
@@ -22,12 +25,17 @@ import {
   level,
   pctText,
   tok,
+  turnsLeft,
   usd,
 } from './calc.ts'
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
-import type { CompactAdvice, Forecast, Level, Peak, Profile } from './calc.ts'
-import { NARROW_W, ROW_W, adviceSvg, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
+import type { CompactAdvice, CompactRun, Forecast, Guess, Level, Peak, Profile } from './calc.ts'
+import { beforeTurn, clearContract, compactWithContract, isContractOn, noteCall, notePrompt, registerContract, startContract } from './contract.ts'
+import { batch, headline } from './core/headline.ts'
+import { emptyContract, outstanding } from './core/model.ts'
+import { GLYPH, LABEL, TONE, act as runAction, openPane, registerPanel } from './panel.tsx'
+import { NARROW_W, ROW_W, agentsSvg, compactingSvg, rowSvg } from './rings.ts'
 import type { AgentLine, RowGauge } from './rings.ts'
 
 const base = (p: unknown) => (typeof p === 'string' ? (p.split('/').pop() ?? p) : '')
@@ -67,6 +75,8 @@ function describeCall(tool: string, a: Record<string, unknown>): string {
       return `skill ${String(a.skill ?? '')}`
     case 'ToolSearch':
       return 'loading tools'
+    case 'mcp__aurora-pulse__contract':
+      return 'updating the request list'
     default:
       if (tool.startsWith('mcp__')) return tool.split('__').slice(1).join(' ')
       return tool
@@ -86,6 +96,9 @@ const turnCount = atom({ plugin: 'aurora-pulse', key: 'turnCount' } as const, 0)
 const activity = atom({ plugin: 'aurora-pulse', key: 'activity' } as const, null as Activity | null)
 const agents = atom({ plugin: 'aurora-pulse', key: 'agents' } as const, {} as Record<string, AgentRow>)
 const compacting = atom({ plugin: 'aurora-pulse', key: 'compacting' } as const, null as Compacting | null)
+// Written by contract.ts; declared here too, as each file must name the values it reads.
+const contract = atom({ plugin: 'aurora-pulse', key: 'contract' } as const, emptyContract(), { shape: 'contract-1' })
+const carry = atom({ plugin: 'aurora-pulse', key: 'carry' } as const, null as Carry | null)
 /** A compaction that never reported back is let go after this long. */
 const COMPACT_GIVE_UP = 10 * MIN
 /** A compaction queued for the turn's end that has not started this long after it. */
@@ -269,8 +282,12 @@ const rt = {
   fx: [] as { key: string; draw: (frame: number) => { columns: number; rows: number; cells: string } }[],
   frame: 0,
   peaks: {} as Record<string, Peak[]>,
-  /** The advice last toasted, so each moment is told once. */
-  adviceToldFor: '',
+  /** Past compactions and how much each turn grew the context, across sessions. */
+  runs: [] as CompactRun[],
+  growth: [] as number[],
+  guesses: [] as Guess[],
+  /** The context at the end of the last turn; undefined after a compaction. */
+  lastCtx: undefined as number | undefined,
   isCompacting: false,
   /** When the main turn last ended: a compaction still only queued long after it never started. */
   idleAt: 0,
@@ -328,19 +345,21 @@ async function record($: EngineInterface, l: Live, at: number) {
     const step = crossed(a.step, w.percentUsed)
     if (step !== undefined) {
       const left = r !== undefined ? `, resets in ${dur(r - at)}` : ''
-      $.ui.toast(`aurora-pulse: ${label(w.kind)} window at ${pctText(w.percentUsed)}${left}`, { timeoutMs: 8000 })
+      $.ui.toast(`${label(w.kind)} limit: ${pctText(w.percentUsed)} used${left}`, { timeoutMs: 8000 })
       a.step = step
     }
     const f = forecast(w, stored[w.kind], at, rt.profiles[w.kind])
     if (f.isShort && !a.short && f.emptyIn !== undefined && f.emptyIn < 2 * HOUR && w.percentUsed >= 30) {
       $.ui.toast(
-        `aurora-pulse: at this pace ${label(w.kind)} runs out in ~${dur(f.emptyIn)}, reset in ${dur(f.resetIn)}`,
+        `At this pace the ${label(w.kind)} limit runs out in about ${dur(f.emptyIn)}. It resets in ${dur(f.resetIn)}.`,
         { timeoutMs: 10000 },
       )
       a.short = true
     }
     alerts[w.kind] = a
+    if (r !== undefined && f.atReset !== undefined && f.out === undefined) rt.guesses = addGuess(rt.guesses, { kind: w.kind, r, at, p: f.atReset })
   }
+  await $.store.set('guesses', rt.guesses)
   await $.store.set('history', stored)
   if (JSON.stringify(alerts) !== alertsBefore) await $.store.set('alerts', alerts)
   const hour = Math.floor(at / HOUR)
@@ -356,36 +375,17 @@ async function adviceNow($: EngineInterface, t: number): Promise<CompactAdvice> 
   const l = await read($, live)
   const c = await read($, cache)
   const hist = await read($, history)
-  const done = await read($, compacted)
-  const n = await read($, turnCount)
+  const all = batch(await read($, contract))
   const ctxPct = l?.ctxPercent ?? (l?.ctxTokens !== undefined && l.ctxWindow ? (l.ctxTokens / l.ctxWindow) * 100 : undefined)
   return compactAdvice({
     ctxPct,
     ctxTokens: l?.ctxTokens,
     cache: cacheState(c.lastAt, rt.ttlMs, t),
     isShort: limitTight(shortest(l, hist, t)),
-    turnsSince: n - (done?.turnsAt ?? 0),
     autoAt: rt.autoAt,
+    allDone: all.length > 0 && all.every(r => r.status === 'done') && !rt.isWorking,
+    runs: rt.runs,
   })
-}
-
-/**
- * What the summary should keep: the work in flight, named from your own last requests, so a
- * compaction mid-task does not lose the thread.
- */
-async function focusFor($: EngineInterface, extra: string): Promise<string> {
-  const msgs = await $.session.messages().catch(() => [])
-  const asks = msgs
-    .filter(m => m.role === 'user' && typeof m.text === 'string' && m.text.trim() !== '' && !m.text.trimStart().startsWith('<'))
-    .slice(-3)
-    .map(m => `«${m.text.trim().replace(/\s+/g, ' ').slice(0, 240)}»`)
-  return [
-    'Keep what is needed to carry on: the current goal, decisions made and why, open TODOs, exact file paths, commands, and errors still unresolved. Drop finished exploration and long tool output.',
-    extra ? `Focus on: ${extra}.` : '',
-    asks.length > 0 ? `The latest requests, newest last: ${asks.join(' ')}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n')
 }
 
 /**
@@ -400,7 +400,7 @@ async function runCompact($: EngineInterface, extra = ''): Promise<string> {
     await update($, compacting, () => ({ since: at, phase: busy ? 'queued' : 'running' }))
     ensureTick($)
     void $.command
-      .run({ command: 'compact', args: await focusFor($, extra) })
+      .run({ command: 'compact', args: extra })
       // Idle, the command has run by now (or was skipped): the card goes. Mid-turn it may only have
       // been queued: the card stays until session.compact reports, or the tick lets it go.
       .then(async () => {
@@ -426,7 +426,7 @@ async function directCompact($: EngineInterface, extra: string): Promise<string>
   if (await isCompactBusy($)) return 'aurora-pulse: already compacting'
   rt.isCompacting = true
   try {
-    const r = await $.session.compact({ instructions: await focusFor($, extra) })
+    const r = await $.session.compact(extra ? { instructions: extra } : {})
     return r.skip !== undefined ? `aurora-pulse: compaction skipped (${r.skip})` : ''
   } catch (err) {
     return `aurora-pulse: could not compact: ${err instanceof Error ? err.message : String(err)}`
@@ -483,26 +483,35 @@ async function statsText($: EngineInterface): Promise<string> {
   }
   const done = await read($, compacted)
   if (done) lines.push(`last compaction: ${clockAt(done.at, t)}${done.before !== undefined ? `, ${tok(done.before)} → ${tok(done.after)}` : ''}`)
+  for (const { w } of forecastAll(l, hist, t)) {
+    const g = guessError(rt.guesses, w.kind, rt.peaks[w.kind] ?? [], t)
+    if (g.off !== undefined) lines.push(`${label(w.kind)} forecast: off by ${g.off.toFixed(0)} points on average over ${g.count} checks`)
+  }
+  const c2 = await read($, contract)
+  if (c2.requests.length > 0) lines.push(`requests: ${outstanding(c2).length} open, ${c2.requests.filter(r => r.status === 'done').length} done`)
   const adv = await adviceNow($, t)
-  lines.push(adv.level === 'none' ? 'compact: not needed now' : `compact: ${adv.why} (saves ~${tok(adv.saveTok)} per turn) — /pulse compact [focus]`)
+  lines.push(adv.level === 'none' ? 'compact: not needed now' : `compact: ${adv.why || 'available'}${adv.after !== undefined ? `, ${tok(l?.ctxTokens)} to about ${tok(adv.after)}` : ''}. Run /pulse compact [focus]`)
   return lines.join('\n')
 }
 
 
 const fiveOf = (l: Live | null) => l?.windows.find(w => w.kind === 'five_hour')?.percentUsed
 
-const USAGE = '/pulse [stats|compact [what to keep]]'
+const USAGE = '/pulse [stats|requests|compact [what to keep]]'
 
 export const register: Register = (on, options) => {
   rt.ttlMs = options.cacheTtl === '5m' ? 5 * MIN : HOUR
   const ttlMs = rt.ttlMs
+  registerContract(on)
+  registerPanel(on)
 
   on('session.start', async ($, e, next) => {
+    await startContract($)
     try {
       await $.command.register({
         name: 'pulse',
-        description: 'Usage dashboard: /pulse stats, or /pulse compact [what to keep] for a focused compaction',
-        argumentHint: '[stats|compact [focus]]',
+        description: 'Usage stats, the list of your open requests, or a compaction that keeps them',
+        argumentHint: '[stats|requests|compact [focus]]',
       })
     } catch {
       // Another plugin holds /pulse (the original usage-pulse): turn it off to take the command over.
@@ -512,6 +521,9 @@ export const register: Register = (on, options) => {
     const stored = ((await $.store.get('history')) ?? {}) as Record<string, Sample[]>
     await update($, history, () => stored)
     rt.profiles = ((await $.store.get('profiles')) ?? {}) as Record<string, Profile>
+    rt.runs = ((await $.store.get('runs')) ?? []) as CompactRun[]
+    rt.growth = ((await $.store.get('growth')) ?? []) as number[]
+    rt.guesses = ((await $.store.get('guesses')) ?? []) as Guess[]
     rt.peaks = ((await $.store.get('peaks')) ?? {}) as Record<string, Peak[]>
     await learnAll($, stored, t)
     const u = await $.session.usage().catch(() => undefined)
@@ -553,15 +565,8 @@ export const register: Register = (on, options) => {
       const adv = await adviceNow($, at)
       if (c.lastAt !== null && cs.state !== 'cold' && cs.left <= 3 * MIN && rt.coolWarnedFor !== c.lastAt) {
         rt.coolWarnedFor = c.lastAt
-        const tail = adv.level !== 'none' ? ' — or let it go and compact then' : ' — reply now to keep it warm'
-        $.ui.toast(`aurora-pulse: prompt cache goes cold in ${dur(cs.left)}${tail}`, { timeoutMs: 10000 })
-      }
-      // Each moment worth compacting is told once: a level change, or another 20% of context.
-      const l = await read($, live)
-      const told = `${adv.level}:${Math.floor((ctxLoad(l) ?? 0) / 20)}`
-      if ((adv.level === 'now' || adv.level === 'urgent') && rt.adviceToldFor !== told) {
-        rt.adviceToldFor = told
-        $.ui.toast(`aurora-pulse: ${adv.why} · /pulse compact`, { timeoutMs: 12000 })
+        const tail = adv.level !== 'none' ? '. A good time to compact.' : '. Reply before then to keep it.'
+        $.ui.toast(`The prompt cache expires in ${dur(cs.left)}${tail}`, { timeoutMs: 10000 })
       }
     })
 
@@ -601,7 +606,9 @@ export const register: Register = (on, options) => {
       .catch(() => undefined)
     // Tick once a second while working so the elapsed time counts up.
     ensureTick($)
-    return next(e)
+    const r = await next(e)
+    if (r.drop === undefined) await notePrompt($, e)
+    return r
   })
 
   // whats-agent-doing: name the current step. Never lets its own bookkeeping fail the call.
@@ -610,7 +617,9 @@ export const register: Register = (on, options) => {
     if (typeof a.agentId === 'string') {
       const step = describeCall(String(e.tool), a)
       void touchAgent($, a.agentId, x => ({ ...x, step, tools: x.tools + 1, status: 'running', endedAt: undefined }))
-      return next(e)
+      const r = await next(e)
+      await noteCall($, e, r)
+      return r
     }
     if (!rt.isWorking) return next(e)
     const mark = (text: string) =>
@@ -620,6 +629,7 @@ export const register: Register = (on, options) => {
         .catch(() => undefined)
     await mark(describeCall(String(e.tool), a))
     const result = await next(e)
+    await noteCall($, e, result)
     await mark('thinking')
     return result
   })
@@ -649,10 +659,17 @@ export const register: Register = (on, options) => {
       if (top && top.percentUsed >= 95 && !(rt.limitHit?.kind === top.kind && sameReset(rt.limitHit.r, resetMs(top)))) {
         rt.limitHit = { at, kind: top.kind, r: resetMs(top) }
         const r = resetMs(top)
-        $.ui.toast(`aurora-pulse: ${label(top.kind)} limit reached${r !== undefined ? ` — resets ${clockAt(r, at)}` : ''}`, { timeoutMs: 10000 })
+        $.ui.toast(`${label(top.kind)} limit reached${r !== undefined ? `. It resets at ${clockAt(r, at)}.` : ''}`, { timeoutMs: 10000 })
       }
     }
     await update($, turnCount, n => n + 1)
+    if (l.ctxTokens !== undefined) {
+      if (rt.lastCtx !== undefined && l.ctxTokens > rt.lastCtx) {
+        rt.growth = [...rt.growth, l.ctxTokens - rt.lastCtx].slice(-60)
+        await $.store.set('growth', rt.growth)
+      }
+      rt.lastCtx = l.ctxTokens
+    }
     if (u) {
       await update($, cache, c => ({
         lastAt: at,
@@ -695,7 +712,8 @@ export const register: Register = (on, options) => {
 
   // A teammate or background agent woken by a message runs again.
   on('turn.start', async ($, e, next) => {
-    if (e.agentId !== undefined) {
+    if (e.agentId === undefined) await beforeTurn($)
+    else {
       const id = e.agentId
       const at = await $.clock.now().catch(() => 0)
       const map = await read($, agents).catch(() => ({}) as Record<string, AgentRow>)
@@ -728,9 +746,10 @@ export const register: Register = (on, options) => {
       await update($, compacting, c => ({ since: c?.since ?? at, phase: 'running' as const })).catch(() => undefined)
       ensureTick($)
     }
+    const began = await $.clock.now().catch(() => 0)
     let r: Awaited<ReturnType<typeof next>>
     try {
-      r = await next(e)
+      r = await compactWithContract($, e, next)
     } finally {
       if (isMain) await update($, compacting, () => null).catch(() => undefined)
     }
@@ -746,10 +765,11 @@ export const register: Register = (on, options) => {
         const after = r.tokensAfter
         return { ...prev, ctxTokens: after, ctxPercent: after !== undefined && prev.ctxWindow ? (after / prev.ctxWindow) * 100 : undefined }
       })
-      rt.adviceToldFor = ''
+      rt.lastCtx = undefined
       void readAutoCompact($)
-      if (r.tokensBefore !== undefined) {
-        $.ui.toast(`aurora-pulse: compacted ${tok(r.tokensBefore)} → ${tok(r.tokensAfter)}`, { timeoutMs: 6000 })
+      if (r.tokensBefore !== undefined && r.tokensAfter !== undefined) {
+        rt.runs = [...rt.runs, { before: r.tokensBefore, after: r.tokensAfter, ms: at - began }].slice(-40)
+        await $.store.set('runs', rt.runs)
       }
     } catch {
       // Bookkeeping only: the compaction itself stands.
@@ -759,6 +779,7 @@ export const register: Register = (on, options) => {
 
   on('session.end', ($, e, next) => {
     if (e.reason === 'clear') {
+      clearContract($)
       void update($, cache, () => EMPTY_CACHE)
       void update($, turns, () => [])
       void update($, compacted, () => null)
@@ -776,6 +797,10 @@ export const register: Register = (on, options) => {
       // /pulse runs between turns already: call the compaction directly (a command from inside a command waits on itself).
       const msg = await directCompact($, rest.join(' '))
       return { text: msg || 'aurora-pulse: compacted' }
+    }
+    if (arg === 'requests') {
+      await openPane($)
+      return { text: 'Requests opened.' }
     }
     return { text: USAGE }
   })
@@ -816,20 +841,20 @@ export const register: Register = (on, options) => {
       (x): x is string => typeof x === 'string',
     )
     const resetAt = alert?.f.resetIn !== undefined ? ` · ↻${clockAt(t + alert.f.resetIn, t)}` : ''
-    const outText = alert?.f.out === 'hit' ? `⚠ ${alert.label} limit hit${resetAt}` : alert?.f.out === 'likely' ? `⚠ ${alert.label} likely out${resetAt}` : ''
+    const outText = alert?.f.out === 'hit' ? `${alert.label} limit reached${resetAt}` : alert?.f.out === 'likely' ? `${alert.label} likely used up${resetAt}` : ''
     // A clock time, not a countdown: it reads as past once the moment has gone by.
-    const dryAt = alert ? `⚠ ${alert.label} dry ~${clockAt(t + (alert.f.emptyIn ?? 0), t)}` : ''
+    const dryAt = alert ? `${alert.label} runs out ~${clockAt(t + (alert.f.emptyIn ?? 0), t)}` : ''
     const verdictLong = alert
       ? outText || dryAt
       : tight
-        ? `nonstop: ${label(tight.w.kind)} dry ${dur(tight.f.nonstopIn)}`
+        ? `${label(tight.w.kind)} lasts ${dur(tight.f.nonstopIn)} nonstop`
         : pastBits.length > 0
           ? `prev ${pastBits.join(' · ')}`
           : 'learning your usage…'
     const verdictShort = alert
-      ? alert.f.out ? `⚠ ${alert.label} limit` : `⚠ ${alert.label} dry ${dur(alert.f.emptyIn)}`
+      ? alert.f.out ? `${alert.label} limit` : `${alert.label} out in ${dur(alert.f.emptyIn)}`
       : tight
-        ? `${label(tight.w.kind)} ∞→${dur(tight.f.nonstopIn)}`
+        ? `${label(tight.w.kind)} lasts ${dur(tight.f.nonstopIn)} nonstop`
         : pastBits.length > 0
           ? pastBits.join(' ')
           : 'learning…'
@@ -895,10 +920,20 @@ export const register: Register = (on, options) => {
     }
 
     const adv = await adviceNow($, t)
-    // Mid-turn the cache is hot and the work in flight: only an imminent auto-compact is worth a word.
-    const showAdvice = adv.level !== 'none' && e.props.maxRows >= 4 && (!e.props.isWorking || adv.level === 'urgent')
+    const head = isContractOn() || adv.level === 'now'
+      ? headline({
+          contract: await read($, contract),
+          carry: await read($, carry),
+          isWorking: e.props.isWorking,
+          compactWhy: adv.level === 'now' && !e.props.isWorking ? `${adv.why}, ${tok(l?.ctxTokens)} to about ${tok(adv.after)}` : undefined,
+          size: tok,
+        })
+      : undefined
+    const canCompact = adv.level !== 'none'
+    const showLine = (head !== undefined || canCompact) && e.props.maxRows >= 3
     const cp = await read($, compacting)
     const cpElapsed = cp ? secs(t - cp.since) : ''
+    const openCount = outstanding(await read($, contract)).length
     const agentMap = await read($, agents)
     const shownAgents = visibleAgents(agentMap, t)
     const depthOf = (a: AgentRow) => {
@@ -917,11 +952,30 @@ export const register: Register = (on, options) => {
     }))
     const moreAgents = Math.max(0, shownAgents.length - MAX_AGENTS)
     // Terminal rows: two for the gauges, one for the compacting or advice line, the rest for agents.
-    const termRoom = Math.max(0, e.props.maxRows - 2 - (cp || showAdvice ? 1 : 0))
+    const termRoom = Math.max(0, e.props.maxRows - 2 - (cp || showLine ? 1 : 0))
     const termAgents = agentLines.length + moreAgents > termRoom ? Math.max(0, termRoom - 1) : agentLines.length
     const termHidden = shownAgents.length - termAgents
-    const advColor = adv.level === 'urgent' ? 'error' : adv.level === 'now' ? 'warning' : 'subtle'
-    const advText = `⇣ ${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
+    const guess = compactGuess(l?.ctxTokens ?? 0, rt.runs)
+    /** The one line under the gauges: what matters now, its buttons, and Compact at the end. */
+    const messageLine = (isSlim: boolean) => (
+      <Box key="line" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap={1} marginTop={isTerminal ? undefined : 'sm'} paddingX={isTerminal ? undefined : 'xs'}>
+        <Box key="words" flexDirection="row" gap={1} flexGrow={1} flexShrink={1} minWidth={0}>
+          {head && <Text color={TONE[head.tone]}>{GLYPH[head.tone]}</Text>}
+          {head && <Text bold={head.tone !== 'plain'} color={head.tone === 'plain' || head.tone === 'good' ? undefined : TONE[head.tone]} wrap="truncate-end">{head.title}</Text>}
+          {head && head.detail !== '' && !isSlim && <Text dimColor wrap="truncate-end">{head.detail}</Text>}
+        </Box>
+        <Box key="buttons" flexDirection="row" gap={1} flexShrink={0}>
+          {(head?.actions ?? []).map(a => (
+            <Button key={`do-${a}`} onPress={() => void runAction($, a, head!)}>{LABEL[a]}</Button>
+          ))}
+          {canCompact && (
+            <Button key="compact" variant="primary" onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
+              {e.props.isWorking ? 'Compact after this turn' : 'Compact'}
+            </Button>
+          )}
+        </Box>
+      </Box>
+    )
 
     const act = await read($, activity)
     // Desktop and mobile: the whole row as one SVG that scales to fit its slot, advice under it.
@@ -943,7 +997,7 @@ export const register: Register = (on, options) => {
         label: 'ctx',
         value: l?.ctxTokens !== undefined ? tok(l.ctxTokens) : pctText(ctxPct),
         valueColor: hex(heat(load ?? 0)),
-        note: rt.autoAt !== undefined ? `auto ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : '',
+        note: turnsLeft(l?.ctxTokens, rt.autoAt, rt.growth) || (rt.autoAt !== undefined) ? turnsLeft(l?.ctxTokens, rt.autoAt, rt.growth) || `auto ${tok(rt.autoAt)}` : l?.ctxWindow ? `of ${tok(l.ctxWindow)}` : '',
         pct: ctxPct ?? 0,
         mark: rt.autoAt !== undefined && l?.ctxWindow ? (rt.autoAt / l.ctxWindow) * 100 : undefined,
         from: hex(PALETTE.ctx!.from),
@@ -968,10 +1022,6 @@ export const register: Register = (on, options) => {
       const rows = narrow
         ? [rowSvg(row.slice(0, 2), usd(l?.costUsd), rate, '', false, undefined, W), rowSvg(row.slice(2, 4), '', '', verdictDesk, Boolean(alert), doing, W, 2)]
         : [rowSvg(row, usd(l?.costUsd), rate, verdictDesk, Boolean(alert), doing)]
-      // Whole phrases only: drop the savings before cutting a word.
-      const ADV_MAX = 70
-      const withSave = `${adv.why}${adv.saveTok ? ` · saves ~${tok(adv.saveTok)}/turn` : ''}`
-      const advLine = withSave.length <= ADV_MAX ? withSave : adv.why
       return (
         <Box flexDirection="column">
           {rows.map((src, i) => (
@@ -989,22 +1039,10 @@ export const register: Register = (on, options) => {
           )}
           {cp && (
             <Box key="compacting" flexDirection="row" justifyContent="center" marginTop="sm" paddingX="xs">
-              <Svg source={compactingSvg(cp.phase, cpElapsed, W)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
+              <Svg source={compactingSvg(cp.phase, cpElapsed, W, t - cp.since, guess.ms, openCount)} alt={cp.phase === 'running' ? `Compacting, ${cpElapsed}` : 'Compact queued until this turn ends'} />
             </Box>
           )}
-          {!cp && showAdvice && adv.level !== 'none' && (
-            <Box key="advice" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap="sm" marginTop="sm" paddingX="xs">
-              {/* The card gives way to a narrow slot; the button keeps its full width. */}
-              <Box key="card" flexGrow={1} flexShrink={1} minWidth={0}>
-                <Svg source={adviceSvg(narrow ? '' : clip(advLine, ADV_MAX), adv.level, W - 110)} alt={withSave} />
-              </Box>
-              <Box key="btn" flexShrink={0}>
-                <Button key="compact" variant={adv.level === 'urgent' ? 'primary' : 'secondary'} onPress={() => void runCompact($).then(m => m && $.ui.toast(m))}>
-                  Compact
-                </Button>
-              </Box>
-            </Box>
-          )}
+          {!cp && showLine && messageLine(narrow)}
           {below}
         </Box>
       )
@@ -1082,15 +1120,10 @@ export const register: Register = (on, options) => {
         )}
         {cp && (
           <Box key="compacting" flexDirection="row" gap={1}>
-            <Text color="#7fd8c8">{cp.phase === 'running' ? `◐ compacting · ${cpElapsed}` : '◌ compact queued · starts when this turn ends'}</Text>
+            <Text color="#7fd8c8">{cp.phase === 'running' ? `Compacting, ${cpElapsed} of about ${secs(guess.ms)}` : 'Compacts when this turn ends'}</Text>
           </Box>
         )}
-        {!cp && showAdvice && (
-          <Box key="advice" flexDirection="row" gap={1}>
-            <Text color={advColor} wrap="truncate-end">{advText}</Text>
-            <Button key="compact" label={e.props.isWorking ? 'compact after turn' : 'compact'} plain onPress={() => void runCompact($).then(m => m && $.ui.toast(m))} />
-          </Box>
-        )}
+        {!cp && showLine && messageLine(cols < 90)}
         {below}
       </Box>
     )
