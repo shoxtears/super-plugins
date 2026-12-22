@@ -31,6 +31,7 @@ import {
 import { PALETTE, barCells, heat, hex, ramp } from './gauge.ts'
 import { chipCells, chipWidth, effortOf, isAnimated, modelInfo, stripCells, stripWidth } from './vibe.ts'
 import type { CompactAdvice, CompactRun, Forecast, Guess, Level, Peak, Profile } from './calc.ts'
+import { journalPath, log, logError, startJournal } from './journal.ts'
 import { beforeTurn, clearContract, compactWithContract, isContractOn, noteCall, notePrompt, registerContract, startContract } from './contract.ts'
 import { batch, headline } from './core/headline.ts'
 import { emptyContract, outstanding } from './core/model.ts'
@@ -344,6 +345,7 @@ async function record($: EngineInterface, l: Live, at: number) {
     const a = alerts[w.kind]?.r === r ? alerts[w.kind] : { r, step: 0 }
     const step = crossed(a.step, w.percentUsed)
     if (step !== undefined) {
+      log($, 'warned', { kind: w.kind, at: step, used: w.percentUsed })
       const left = r !== undefined ? `, resets in ${dur(r - at)}` : ''
       $.ui.toast(`${label(w.kind)} limit: ${pctText(w.percentUsed)} used${left}`, { timeoutMs: 8000 })
       a.step = step
@@ -354,6 +356,7 @@ async function record($: EngineInterface, l: Live, at: number) {
         `At this pace the ${label(w.kind)} limit runs out in about ${dur(f.emptyIn)}. It resets in ${dur(f.resetIn)}.`,
         { timeoutMs: 10000 },
       )
+      log($, 'warned', { kind: w.kind, emptyInMin: Math.round(f.emptyIn / MIN), used: w.percentUsed })
       a.short = true
     }
     alerts[w.kind] = a
@@ -394,6 +397,7 @@ async function adviceNow($: EngineInterface, t: number): Promise<CompactAdvice> 
  */
 async function runCompact($: EngineInterface, extra = ''): Promise<string> {
   if (await isCompactBusy($)) return ''
+  log($, 'press', { what: 'compact', ctx: (await read($, live))?.ctxTokens, isWorking: rt.isWorking })
   try {
     const busy = rt.isWorking
     const at = await $.clock.now()
@@ -408,6 +412,7 @@ async function runCompact($: EngineInterface, extra = ''): Promise<string> {
       })
       .catch(async err => {
         await update($, compacting, () => null).catch(() => undefined)
+        logError($, 'compact', err)
         $.ui.toast(`aurora-pulse: compact failed: ${err instanceof Error ? err.message : String(err)}`)
       })
     return ''
@@ -429,6 +434,7 @@ async function directCompact($: EngineInterface, extra: string): Promise<string>
     const r = await $.session.compact(extra ? { instructions: extra } : {})
     return r.skip !== undefined ? `aurora-pulse: compaction skipped (${r.skip})` : ''
   } catch (err) {
+    logError($, 'compact', err)
     return `aurora-pulse: could not compact: ${err instanceof Error ? err.message : String(err)}`
   } finally {
     rt.isCompacting = false
@@ -491,9 +497,11 @@ async function statsText($: EngineInterface): Promise<string> {
   if (c2.requests.length > 0) lines.push(`requests: ${outstanding(c2).length} open, ${c2.requests.filter(r => r.status === 'done').length} done`)
   const adv = await adviceNow($, t)
   lines.push(adv.level === 'none' ? 'compact: not needed now' : `compact: ${adv.why || 'available'}${adv.after !== undefined ? `, ${tok(l?.ctxTokens)} to about ${tok(adv.after)}` : ''}. Run /pulse compact [focus]`)
+  if (journalPath()) lines.push(`journal: ${journalPath()}`)
   return lines.join('\n')
 }
 
+const mins = (ms: number | undefined) => (ms === undefined ? undefined : Math.round(ms / MIN))
 
 const fiveOf = (l: Live | null) => l?.windows.find(w => w.kind === 'five_hour')?.percentUsed
 
@@ -537,6 +545,7 @@ export const register: Register = (on, options) => {
     }
     void readAutoCompact($)
     const model = await $.session.model().catch(() => undefined)
+    void startJournal($, isContractOn(), async () => ({ surface: e.surface, model }))
     const envEffort = await $.env.get('CLAUDE_EFFORT').catch(() => undefined)
     const saved = ((await $.store.get('vibe')) ?? {}) as Vibe
     await update($, vibe, v => ({ model: model ?? v.model ?? saved.model, effort: v.effort ?? envEffort ?? saved.effort }))
@@ -658,6 +667,7 @@ export const register: Register = (on, options) => {
       const top = [...l.windows].sort((a, b) => b.percentUsed - a.percentUsed)[0]
       if (top && top.percentUsed >= 95 && !(rt.limitHit?.kind === top.kind && sameReset(rt.limitHit.r, resetMs(top)))) {
         rt.limitHit = { at, kind: top.kind, r: resetMs(top) }
+        log($, 'limitHit', { kind: top.kind, used: top.percentUsed })
         const r = resetMs(top)
         $.ui.toast(`${label(top.kind)} limit reached${r !== undefined ? `. It resets at ${clockAt(r, at)}.` : ''}`, { timeoutMs: 10000 })
       }
@@ -670,6 +680,7 @@ export const register: Register = (on, options) => {
       }
       rt.lastCtx = l.ctxTokens
     }
+    const spent = l.costUsd !== undefined && rt.lastCost !== undefined ? l.costUsd - rt.lastCost : undefined
     if (u) {
       await update($, cache, c => ({
         lastAt: at,
@@ -688,7 +699,7 @@ export const register: Register = (on, options) => {
         write: u.cache_creation_input_tokens,
         input: u.input_tokens,
         output: u.output_tokens,
-        costUsd: l.costUsd !== undefined && rt.lastCost !== undefined ? l.costUsd - rt.lastCost : undefined,
+        costUsd: spent,
         fiveDelta: five !== undefined && rt.lastFive !== undefined ? five - rt.lastFive : undefined,
         model: u.model,
       }
@@ -697,6 +708,26 @@ export const register: Register = (on, options) => {
       rt.lastFive = five
     }
     await update($, now, () => at)
+    const asked = await read($, contract)
+    const adv = await adviceNow($, at)
+    log($, 'turn', {
+      ms: e.durationMs,
+      reason: e.reason,
+      isAborted: e.isAborted || undefined,
+      model: u?.model,
+      effort: (await read($, vibe)).effort,
+      ctx: l.ctxTokens,
+      autoAt: rt.autoAt,
+      read: u?.cache_read_input_tokens,
+      write: u?.cache_creation_input_tokens,
+      input: u?.input_tokens,
+      output: u?.output_tokens,
+      costUsd: spent,
+      open: outstanding(asked).length,
+      requests: asked.requests.length,
+      advice: adv.level,
+      windows: forecastAll(l, await read($, history), at).map(({ w, f }) => ({ kind: w.kind, used: w.percentUsed, resetInMin: mins(f.resetIn), atReset: f.atReset, emptyInMin: mins(f.emptyIn), isShort: f.isShort, method: f.method })),
+    })
     return result
   })
 

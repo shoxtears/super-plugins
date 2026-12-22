@@ -5,14 +5,31 @@ const PROMPT = 'Fix the login bug. Rewrite the warning texts. Update the README.
 const quotes = PROMPT.split(/(?<=\.)\s/)
 const BAND = { plugin: 'aurora-pulse', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 12, bodyColumns: 120, scroll: { offset: 0, bodyRows: 12 } } } as const
 
-type World = { tokens?: number; answer?: () => string; env?: Record<string, string>; rows?: unknown[]; mayAppend?: boolean }
+type World = { tokens?: number; answer?: () => string; env?: Record<string, string>; rows?: unknown[]; mayAppend?: boolean; files?: Record<string, string>; summary?: string }
 
 /** The engine beneath the mod, answering from memory; what the mod sent it is collected. */
 async function world($: any, on: any, w: World = {}) {
-  const seen = { appended: [] as string[], submitted: [] as string[], asked: 0, compactArgs: [] as (string | undefined)[], rows: (w.rows ?? []) as any[] }
+  const seen = { appended: [] as string[], submitted: [] as string[], asked: 0, compactArgs: [] as (string | undefined)[], rows: (w.rows ?? []) as any[], files: { ...w.files } as Record<string, string> }
   mock.store(on, {})
   mock.clock(on, { now: T })
   mock.env(on, w.env ?? { CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' })
+  on('session.id', () => ({ value: 's1' }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
+  on('fs.stat', (_: any, e: any) => {
+    if (seen.files[e.path] === undefined) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: new TextEncoder().encode(seen.files[e.path]).length, mtimeMs: T, isLink: false, version: 1 } }
+  })
+  on('fs.read', (_: any, e: any) => {
+    const text = seen.files[e.path]
+    if (text === undefined) throw new Error('ENOENT')
+    if (e.as !== 'bytes') return { value: text }
+    return { value: { base64: (new TextEncoder().encode(text).subarray(e.offset, e.offset + e.length) as any).toBase64() } }
+  })
+  on('fs.list', () => ({ value: [] }))
+  on('fs.write', (_: any, e: any) => {
+    seen.files[e.path] = e.text
+    return { value: undefined }
+  })
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('command.register', (_: any, e: any) => ({ value: { command: e.name } }))
   on('tool.register', (_: any, e: any) => ({ value: { tool: `mcp__aurora-pulse__${e.name}` } }))
@@ -41,7 +58,7 @@ async function world($: any, on: any, w: World = {}) {
   on('classic.Stop', () => ({}))
   on('session.compact', (_: any, e: any) => {
     seen.compactArgs.push(e.instructions)
-    return { messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }], tokensBefore: 240_000, tokensAfter: 28_000 }
+    return { messages: [{ role: 'user', text: w.summary ?? 'SUMMARY', toolUses: [] }], tokensBefore: 240_000, tokensAfter: 28_000 }
   })
   on('ui.render', { component: 'AbovePrompt' }, ($: any, e: any) => {
     const { Box } = $.ui.resolve(e)
@@ -243,4 +260,25 @@ test('desktop at 277k: working shows the step beside Compact; once all is done i
   expect(await ui.find({ key: 'do-review' })).toBeDefined()
   expect((await ui.find({ key: 'compact' }))?.text).toBe('Compact')
   await ui.unmount()
+})
+
+test('a compaction brings back what was said before the mod was there, and the journal says what it did', async ($, on) => {
+  const line = (uuid: string, parentUuid: string | null, text: string) => JSON.stringify({ type: 'user', uuid, parentUuid, timestamp: '2026-12-22T09:00:00Z', message: { role: 'user', content: text } })
+  const pad = JSON.stringify({ type: 'assistant', uuid: 'b', parentUuid: 'a', timestamp: '2026-12-22T09:00:01Z', message: { content: 'ж'.repeat(3_000_000) } })
+  const summary = 'This session is being continued. It said "yes, go".\n\n## 3. Decisions\n- Use Postgres for storage. Why: many users\n\n## 4. Failed attempts\n- none'
+  const seen = await world($, on, { summary, files: { '/t.jsonl': `${[line('a', null, 'The very first wish'), pad, line('c', 'b', 'yes, go')].join('\n')}\n` } })
+  await say($, PROMPT)
+  await stop($)
+  const text = (await compact($)).messages!.map((m: any) => m.text).join('\n')
+  expect(text).toContain('<message>\nThe very first wish')
+  expect(text).toContain('<message>\nyes, go')
+  expect(text).toContain(`<message>\n${PROMPT}`)
+  expect(text).toMatch(/D\d+ Use Postgres for storage/)
+  await compact($)
+  expect(seen.compactArgs[1]).toMatch(/D\d+ Use Postgres for storage/)
+  const journal = seen.files['/data/journal/s1.jsonl']!
+  const events = journal.trim().split('\n').map(l => JSON.parse(l))
+  expect(events.map(x => x.e)).toEqual(expect.arrayContaining(['start', 'split', 'sentBack', 'transcript', 'compact']))
+  expect(events.find(x => x.e === 'compact')).toMatchObject({ trigger: 'manual', asks: 3, attached: 3, skipped: 0, decisions: 1 })
+  expect(journal).not.toContain('login')
 })
