@@ -13,6 +13,8 @@ A shared marketplace of Claude Code mods. Add yours under `plugins/<name>/` and 
 
 - A prompt of 100 characters, three sentences or a list, and any prompt written while a request is open, is read by Haiku on your own Claude account. This counts toward your usage.
 - Your messages and the request list are kept with the session and go away with `/clear`. Compaction sizes, context growth and past forecasts are kept across sessions, on your computer.
+- A journal of what the mod did (sizes, counts, timings, forecasts, errors) is written on your computer, a file each time a session starts, for 180 days. It holds no text of your messages; an error may name a file. `/pulse stats` shows where it is.
+- When compacting, it reads the session's own file to bring back your earlier messages.
 - Background programs (`claude -p`, the SDK) keep no request list. `AURORA_CONTRACT=0` turns the list off, `AURORA_CONTRACT=1` turns it on everywhere.
 
 ## Install

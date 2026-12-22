@@ -144,6 +144,8 @@ declare module 'claude-code' {
       asks: Shaped<Ask[]>
       /** The last compaction's hand-over, until the next turn. */
       carry: Carry | null
+      /** The session's own file. */
+      transcript: string
       /** The text last attached to a compaction. */
       handoff: string
       /** The pane: the request opened, and whether the handoff shows instead of the list. */

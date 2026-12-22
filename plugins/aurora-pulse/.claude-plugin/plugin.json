@@ -1,6 +1,6 @@
 {
   "name": "aurora-pulse",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Keeps every request you make until it is finished, carries requests, decisions and your exact words through each compaction, and shows limits, context, cache and cost in one row above the prompt.",
   "types": "./types/index.d.ts",
   "userConfig": {

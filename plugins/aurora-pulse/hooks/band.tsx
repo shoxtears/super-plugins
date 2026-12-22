@@ -52,6 +52,10 @@ const AGENT: Record<AgentLine['status'], { glyph: string; tone: Tone }> = {
 const fits = (m: Meter, columns: number, perRow: number) =>
   columns <= 0 || 0.88 * ((m.label?.length ?? 0) + m.value.length) + 0.78 * (m.note?.length ?? 0) + 1.8 <= (columns - 2 * (perRow - 1)) / perRow
 
+/** Whether the title can stand whole on one row with the buttons. */
+const fitsBeside = (s: Status, columns: number) =>
+  columns <= 0 || 0.88 * (s.title.length + (s.note?.length ?? 0)) + s.actions.reduce((n, a) => n + 0.88 * a.label.length + 3.6, 0) + 4 <= columns
+
 export function drawBand(ui: Pick<Elements['desktop'], 'Box' | 'Text' | 'Button' | 'Svg'>, x: { meters: Meter[]; agents: AgentLine[]; more: number; status: Status; columns: number; isSlim: boolean }, below: RenderChildren) {
   const { Box, Text, Button, Svg } = ui
   const { agents, status, isSlim } = x
@@ -81,17 +85,22 @@ export function drawBand(ui: Pick<Elements['desktop'], 'Box' | 'Text' | 'Button'
     </Box>
   )
 
+  // Buttons that leave no room for the title, as several do on a phone, get a row of their own.
+  const isStacked = status.actions.length > 1 && (isSlim || !fitsBeside(status, x.columns))
+  const isWhole = fitsBeside(isStacked ? { ...status, note: undefined, actions: [] } : status, x.columns)
+
   const words = (
     <Box key="words" flexDirection="row" alignItems="center" columnGap={1} flexGrow={1} flexShrink={1} minWidth={0}>
       {status.glyph !== undefined && glyph(status.glyph, status.tone)}
-      <Box flexShrink={status.detail ? 0 : 1} minWidth={0}>
+      <Box flexShrink={status.detail && isWhole ? 0 : 1} minWidth={0}>
         <Text size="footnote" weight={status.isQuiet ? 'regular' : 'medium'} dimColor={status.isQuiet} wrap="truncate-end">{status.title}</Text>
       </Box>
-      {status.detail && !isSlim && <Text size="footnote" dimColor wrap="truncate-end">{status.detail}</Text>}
+      {/* Gives way long before the title does. */}
+      {status.detail && !isSlim && <Box flexShrink={1000} minWidth={0}><Text size="footnote" dimColor wrap="truncate-end">{status.detail}</Text></Box>}
     </Box>
   )
   const side = (status.note || status.progress || status.actions.length > 0) && (
-    <Box key="side" flexDirection="row" alignItems="center" columnGap="xs" flexShrink={0}>
+    <Box key="side" flexDirection="row" alignItems="center" justifyContent={isStacked && !isSlim ? 'flex-end' : 'flex-start'} columnGap="xs" flexShrink={0}>
       {status.progress && !isSlim && (
         <Box width={16} flexDirection="column"><Svg source={status.progress.bar} alt={status.progress.alt} width={FULL} height={BAR_H} /></Box>
       )}
@@ -103,9 +112,6 @@ export function drawBand(ui: Pick<Elements['desktop'], 'Box' | 'Text' | 'Button'
       ))}
     </Box>
   )
-  // Several buttons leave no room for the words on a phone: they get a row of their own.
-  const isStacked = isSlim && status.actions.length > 1
-
   return (
     // A gap, however small: without one Desktop adds 12px of its own under a row that holds buttons.
     <Box flexDirection="column" rowGap={0.01}>

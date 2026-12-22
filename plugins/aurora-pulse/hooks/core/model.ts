@@ -26,11 +26,11 @@ export const outstanding = (c: Contract) => c.requests.filter(r => r.status === 
 export const live = (c: Contract) => c.requests.filter(r => r.status !== 'dropped' && r.status !== 'replaced')
 export const activeDecisions = (c: Contract) => c.decisions.filter(d => d.replacedBy === undefined)
 
-/** Keeps the newest messages within `max` characters; the oldest go first. */
+/** Keeps the opening message and the newest ones within `max` characters. */
 export function addAsk(list: Ask[], ask: Ask, max = 50_000): Ask[] {
   const all = [...list.filter(a => a.id !== ask.id), { ...ask, text: cut(ask.text, 16_000) }]
   let size = all.reduce((n, a) => n + a.text.length, 0)
-  while (all.length > 1 && size > max) size -= all.shift()!.text.length
+  while (all.length > 1 && size > max) size -= all.splice(all.length > 2 ? 1 : 0, 1)[0]!.text.length
   return all
 }
 
@@ -290,6 +290,19 @@ export function applyUpdate(c: Contract, u: Update, at: number): { contract: Con
     }),
     errors,
   }
+}
+
+/** Decisions a summary names, added to those recorded. Only the same words count as said before: "use X" and "do not use X" are two. */
+export function learnDecisions(c: Contract, found: { what: string; why: string; replaces?: number }[], at: number): Contract {
+  const key = (t: string) => norm(cut(squash(t), 300)).split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ')
+  const active = activeDecisions(c)
+  const known = new Set(active.map(d => key(d.what)))
+  const fresh = found.flatMap(d => {
+    if (known.has(key(d.what))) return []
+    known.add(key(d.what))
+    return [{ ...d, replaces: active.some(a => a.id === d.replaces) ? d.replaces : undefined }]
+  })
+  return fresh.length > 0 ? applyUpdate(c, { decisions: fresh }, at).contract : c
 }
 
 /** A file changed: what was checked before that is no longer. */

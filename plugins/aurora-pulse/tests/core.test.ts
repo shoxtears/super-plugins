@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
-import { handoff, markOf, missingFrom } from '../hooks/core/handoff.ts'
-import { addAsk, applyExtract, applyUpdate, awaited, briefing, choose, emptyContract, fit, gate, isAsking, isCompound, isPassedCheck, markNudged, noteCheck, noteEdit, outstanding, parseExtract, release, uncovered } from '../hooks/core/model.ts'
+import { decisionsIn, handoff, markOf, missingFrom, summaryInstructions } from '../hooks/core/handoff.ts'
+import { activeDecisions, addAsk, applyExtract, applyUpdate, awaited, briefing, choose, emptyContract, fit, gate, isAsking, isCompound, isPassedCheck, learnDecisions, markNudged, noteCheck, noteEdit, outstanding, parseExtract, release, uncovered } from '../hooks/core/model.ts'
+import { asksOf, mergeAsks, rowOf } from '../hooks/core/transcript.ts'
 
 const SEVEN = 'Fix the login bug. Install the design skill. Rewrite the warning texts. Update the README. Add a dark theme. Speed up the tests. Bump the version.'
 const quotes = SEVEN.split(/(?<=\.)\s/)
@@ -93,7 +94,7 @@ test('the handoff holds every open request whole, whatever the budget', () => {
 
 test('messages the conversation still holds are not carried twice', () => {
   const asks = [{ id: 'a', text: 'first message', at: 1 }, { id: 'b', text: 'second message', at: 2 }]
-  const text = handoff({ contract: emptyContract(), asks, kept: 'second   message' })
+  const text = handoff({ contract: emptyContract(), asks, kept: ['second   message'] })
   expect(text).toContain('first message')
   expect(text).not.toContain('second message')
 })
@@ -174,4 +175,81 @@ test('the contract stays within what can be stored, open requests kept', () => {
   const c = fit({ ...emptyContract(), requests })
   expect(JSON.stringify(c).length <= 80_000).toBe(true)
   expect(c.requests.filter(r => r.status === 'open').length).toBe(10)
+})
+
+test('a short yes is carried even when the summary or another message quotes it', () => {
+  const asks = [{ id: 'a', text: 'Да, обнови', at: 1 }, { id: 'b', text: 'Готово', at: 2 }]
+  const text = handoff({ contract: emptyContract(), asks, kept: ['Ты сказал: Да, обнови и проверь', 'Готово'] })
+  expect(text).toContain('<message>\nДа, обнови\n</message>')
+  expect(text).not.toContain('Готово')
+})
+
+test('when not all fits, the opening message stays and the number left out is said', () => {
+  const asks = ['GOAL', 'b', 'c', 'd'].map((t, i) => ({ id: t, text: t.padEnd(10, '.'), at: i }))
+  const text = handoff({ contract: emptyContract(), asks, budget: 20 })
+  expect(text).toContain('GOAL')
+  expect(text).toContain('d.........')
+  expect(text).toContain('2 left out')
+})
+
+test('an opening message too long to carry whole gives its beginning', () => {
+  const asks = [{ id: 'a', text: `GOAL ${'x'.repeat(60_000)}`, at: 1 }, { id: 'b', text: 'yes', at: 2 }]
+  const text = handoff({ contract: emptyContract(), asks })
+  expect(text).toContain('<message>\nGOAL')
+  expect(text).toContain('[cut here')
+  expect(text).toContain('<message>\nyes')
+})
+
+const row = (o: object) => JSON.stringify({ isSidechain: false, timestamp: '2026-12-22T00:00:00Z', ...o })
+const said = (uuid: string, parentUuid: string | null, content: unknown, o: object = {}) => row({ type: 'user', uuid, parentUuid, message: { role: 'user', content }, ...o })
+
+test('the file gives back what was said before a compaction, not what was rewound or written by programs', () => {
+  const lines = [
+    said('a', null, 'the opening wish'),
+    said('x', 'a', 'a rewound idea'),
+    row({ type: 'assistant', uuid: 'b', parentUuid: 'a', message: { content: [] } }),
+    row({ type: 'system', subtype: 'compact_boundary', uuid: 'c', parentUuid: null, logicalParentUuid: 'b' }),
+    said('d', 'c', 'This session is being continued', { isCompactSummary: true }),
+    said('e', 'd', '<command-name>/compact</command-name>'),
+    said('f', 'e', 'from a plugin', { origin: { kind: 'plugin' } }),
+    said('g', 'f', [{ type: 'tool_result', content: 'output' }]),
+    row({ type: 'attachment', uuid: 'h', parentUuid: 'g', attachment: { type: 'queued_command', commandMode: 'prompt', prompt: 'said while it worked', origin: { kind: 'human' } } }),
+    said('s', 'h', 'a subagent', { isSidechain: true }),
+    said('i', 'h', [{ type: 'image' }, { type: 'text', text: 'yes' }]),
+    '{broken',
+  ]
+  const asks = asksOf(lines.flatMap(l => rowOf(l) ?? []))
+  expect(asks.map(a => a.text)).toEqual(['the opening wish', 'said while it worked', 'yes'])
+  const at = Date.parse('2026-12-22T00:00:01Z')
+  expect(mergeAsks(asks, [{ id: 'm1', text: 'yes', at }, { id: 'm2', text: 'yes', at }]).map(a => a.text)).toEqual(['the opening wish', 'said while it worked', 'yes', 'yes'])
+})
+
+const SUMMARY = `This session is being continued.
+## 1. Goal
+- Not a decision at all
+## 3. Decisions
+
+- **Band text** is native text. Why: pictures were scaled.
+  - Rejected: one picture.
+- Store data in Postgres. Why: many users (replaces D1)
+- Decisions are read by code, see 4. below
+## 4. Failed attempts
+- Clearing the cache`
+
+test('decisions of a summary are kept from then on, once each', () => {
+  const found = decisionsIn(SUMMARY)
+  expect(found.map(d => d.what)).toEqual(['Band text is native text.', 'Store data in Postgres.', 'Decisions are read by code, see 4. below'])
+  expect(found[0]!.why).toContain('Rejected: one picture')
+  let c = applyUpdate(emptyContract(), { decisions: [{ what: 'Store data in SQLite', why: '' }] }, 1).contract
+  c = learnDecisions(c, found, 2)
+  expect(activeDecisions(c).map(d => d.what)).not.toContain('Store data in SQLite')
+  expect(activeDecisions(c).length).toBe(3)
+  expect(learnDecisions(c, found.filter(d => !d.replaces), 3)).toBe(c)
+  expect(learnDecisions(c, found, 3)).toBe(c)
+  // A reversal is a decision of its own; prose that names D1 and numbered items that open like a heading change nothing.
+  c = learnDecisions(c, [{ what: 'Do not store data in Postgres', why: '' }], 4)
+  expect(activeDecisions(c).length).toBe(4)
+  const odd = decisionsIn('3. Decisions\n1. Next.js for the frontend\n2. Host on Vercel. Why: it replaces D1 (Cloudflare)\n4. Failed attempts\n- Tried caching it')
+  expect(odd.map(d => [d.what, d.replaces])).toEqual([['Next.js for the frontend', undefined], ['Host on Vercel.', undefined]])
+  expect(summaryInstructions('', activeDecisions(c))).toContain('Store data in Postgres')
 })
