@@ -56,6 +56,7 @@ async function world($: any, on: any, w: World = {}) {
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('tool.call', () => ({ result: {}, text: '' }))
   on('classic.Stop', () => ({}))
+  on('classic.SessionStart', () => ({}))
   on('session.compact', (_: any, e: any) => {
     seen.compactArgs.push(e.instructions)
     return { messages: [{ role: 'user', text: w.summary ?? 'SUMMARY', toolUses: [] }], tokensBefore: 240_000, tokensAfter: 28_000 }
@@ -276,11 +277,17 @@ test('a compaction brings back what was said before the mod was there, and the j
   expect(text).toMatch(/D\d+ Use Postgres for storage/)
   await compact($)
   expect(seen.compactArgs[1]).toMatch(/D\d+ Use Postgres for storage/)
-  const journal = seen.files['/data/journal/s1.jsonl']!
+  const journals = (id: string) => Object.entries(seen.files).filter(([p]) => p.startsWith(`/data/journal/${id}.`)).map(([, t]) => t).join('')
+  const journal = journals('s1')
   const events = journal.trim().split('\n').map(l => JSON.parse(l))
   expect(events.map(x => x.e)).toEqual(expect.arrayContaining(['start', 'split', 'sentBack', 'transcript', 'compact']))
   expect(events.find(x => x.e === 'compact')).toMatchObject({ trigger: 'manual', asks: 3, attached: 3, skipped: 0, decisions: 1 })
   expect(journal).not.toContain('login')
+  // After /clear the session is another one, and so is its journal.
+  await $.classic.SessionStart({ source: 'clear', session_id: 's2', transcript_path: '/t2.jsonl', cwd: '/w' } as never)
+  await stop($)
+  expect(journals('s2')).toContain('"source":"clear"')
+  expect(journals('s1')).toBe(journal)
 })
 
 test('desktop: buttons go under a title that would run into them', async ($, on) => {

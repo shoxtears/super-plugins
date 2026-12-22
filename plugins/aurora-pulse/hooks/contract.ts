@@ -9,12 +9,14 @@ import { EXTRACT_SCHEMA, EXTRACT_SYSTEM, extractPrompt, recheckPrompt } from './
 import { decisionsIn, handoff, handoffOf, markOf, missingFrom, summaryInstructions } from './core/handoff.ts'
 import { asksOf, isMachine, mergeAsks, rowOf } from './core/transcript.ts'
 import type { Row } from './core/transcript.ts'
-import { log, logError } from './journal.ts'
+import { followJournal, log, logError } from './journal.ts'
 import type { Carry } from './core/headline.ts'
 
 const contract = atom({ plugin: 'aurora-pulse', key: 'contract' } as const, emptyContract(), { shape: 'contract-1' })
 const asks = atom({ plugin: 'aurora-pulse', key: 'asks' } as const, [] as Ask[], { shape: 'asks-1' })
 const carry = atom({ plugin: 'aurora-pulse', key: 'carry' } as const, null as Carry | null)
+/** Kept through a reload of the mod, which hears of no new start. */
+const transcript = atom({ plugin: 'aurora-pulse', key: 'transcript' } as const, '')
 const handoffText = atom({ plugin: 'aurora-pulse', key: 'handoff' } as const, '')
 
 const TOOL = 'mcp__aurora-pulse__contract'
@@ -162,6 +164,7 @@ async function fileAsks($: EngineInterface, path: string): Promise<Ask[]> {
 /** The user's messages: from the session's file; without it, those recorded and what the conversation still holds. */
 async function allAsks($: EngineInterface, rows: readonly SessionMessage[]): Promise<Ask[]> {
   const kept = await read($, asks)
+  rt.transcript ??= (await read($, transcript).catch(() => '')) || undefined
   if (rt.transcript) {
     const began = await $.clock.now()
     const file = await fileAsks($, rt.transcript).catch(err => void logError($, 'transcript', err))
@@ -186,7 +189,7 @@ export async function compactWithContract(
   next: (e: SessionCompactInput) => Promise<SessionCompactResult>,
 ): Promise<SessionCompactResult> {
   if (!rt.isOn || e.agentId !== undefined) return next(e)
-  const input = { ...e, instructions: summaryInstructions(e.instructions, activeDecisions(await read($, contract))) }
+  const input = { ...e, instructions: summaryInstructions(e.instructions, activeDecisions(await read($, contract).catch(() => emptyContract()))) }
   if (e.trigger === 'precompute') return next(input)
   await settled($)
   // Taken before the summary runs, so a slow or partial one cannot lose them.
@@ -201,7 +204,7 @@ export async function compactWithContract(
   // A summary fades with each compaction; what it decided is kept from the first one on.
   const summary = r.messages.find(m => m.role === 'user' && isSummary(m.text))?.text ?? ''
   const found = decisionsIn(summary)
-  const known = activeDecisions(await read($, contract)).length
+  const known = activeDecisions(await read($, contract).catch(() => emptyContract())).length
   if (found.length > 0) await saveContract($, k => learnDecisions(k, found, at)).catch(err => logError($, 'decisions', err))
   const c = await freshContract($).catch(() => undefined)
   const open = c ? outstanding(c).length : 0
@@ -382,6 +385,12 @@ export function clearContract($: EngineInterface) {
   void update($, handoffText, () => '')
 }
 
+async function heedPath($: EngineInterface, path: string | undefined) {
+  if (!path || path === rt.transcript) return
+  rt.transcript = path
+  await update($, transcript, () => path).catch(() => undefined)
+}
+
 /** The hooks only the contract has; those it shares are called from register.tsx. */
 export const registerContract = (on: On) => {
   // The list belongs to the main conversation.
@@ -415,7 +424,7 @@ export const registerContract = (on: On) => {
 
   on('classic.Stop', async ($, e, next) => {
     const r = await next(e)
-    rt.transcript = e.transcript_path ?? rt.transcript
+    await heedPath($, e.transcript_path)
     if (!rt.isOn || r.block !== undefined || r.preventContinuation) return r
     try {
       await settled($)
@@ -434,8 +443,9 @@ export const registerContract = (on: On) => {
     return next(e)
   })
 
-  on('classic.SessionStart', ($, e, next) => {
-    rt.transcript = e.transcript_path ?? rt.transcript
+  on('classic.SessionStart', async ($, e, next) => {
+    await heedPath($, e.transcript_path)
+    followJournal($, e.session_id, e.source)
     return next(e)
   })
 }

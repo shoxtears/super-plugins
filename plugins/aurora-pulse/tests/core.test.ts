@@ -192,6 +192,14 @@ test('when not all fits, the opening message stays and the number left out is sa
   expect(text).toContain('2 left out')
 })
 
+test('an opening message too long to carry whole gives its beginning', () => {
+  const asks = [{ id: 'a', text: `GOAL ${'x'.repeat(60_000)}`, at: 1 }, { id: 'b', text: 'yes', at: 2 }]
+  const text = handoff({ contract: emptyContract(), asks })
+  expect(text).toContain('<message>\nGOAL')
+  expect(text).toContain('[cut here')
+  expect(text).toContain('<message>\nyes')
+})
+
 const row = (o: object) => JSON.stringify({ isSidechain: false, timestamp: '2026-12-22T00:00:00Z', ...o })
 const said = (uuid: string, parentUuid: string | null, content: unknown, o: object = {}) => row({ type: 'user', uuid, parentUuid, message: { role: 'user', content }, ...o })
 
@@ -237,5 +245,11 @@ test('decisions of a summary are kept from then on, once each', () => {
   expect(activeDecisions(c).map(d => d.what)).not.toContain('Store data in SQLite')
   expect(activeDecisions(c).length).toBe(3)
   expect(learnDecisions(c, found.filter(d => !d.replaces), 3)).toBe(c)
+  expect(learnDecisions(c, found, 3)).toBe(c)
+  // A reversal is a decision of its own; prose that names D1 and numbered items that open like a heading change nothing.
+  c = learnDecisions(c, [{ what: 'Do not store data in Postgres', why: '' }], 4)
+  expect(activeDecisions(c).length).toBe(4)
+  const odd = decisionsIn('3. Decisions\n1. Next.js for the frontend\n2. Host on Vercel. Why: it replaces D1 (Cloudflare)\n4. Failed attempts\n- Tried caching it')
+  expect(odd.map(d => [d.what, d.replaces])).toEqual([['Next.js for the frontend', undefined], ['Host on Vercel.', undefined]])
   expect(summaryInstructions('', activeDecisions(c))).toContain('Store data in Postgres')
 })

@@ -29,14 +29,20 @@ export function summaryInstructions(focus?: string, known: Decision[] = []): str
     .join('\n')
 }
 
+/** How each section's heading begins, in order. */
+const SECTIONS = [/^Goal\b/i, /^Plan\b/i, /^Decisions\b/i, /^Failed\b/i, /^Files\b/i, /^Open\b/i, /^Background\b/i, /^Next step\b/i]
+
 /** The decisions of a summary: the bullets under its heading, each with what it hangs under it. */
 export function decisionsIn(summary: string): { what: string; why: string; replaces?: number }[] {
-  const items: string[] = []
+  const items: { text: string; replaces?: number }[] = []
   let isIn = false
   let step = 0
-  for (const l of summary.split('\n')) {
+  for (const raw of summary.split('\n')) {
+    // Only the form asked for, at a line's end: "replaces D1" in a sentence may be about anything.
+    const r = /\s*\(replaces D(\d+)\)[.\s]*$/i.exec(raw)
+    const l = r ? raw.slice(0, r.index) : raw
     const head = /^\s*(?:#{1,6}\s*)?\**\s*(\d+)[.)]\s*\**\s*(\S.*)$/.exec(l)
-    if (/^\s*#/.test(l) || (head && /^(?:Goal|Plan|Decisions|Failed|Files|Open|Background|Next)\b/i.test(head[2]!))) {
+    if (/^\s*#/.test(l) || (head && SECTIONS[Number(head[1]) - 1]?.test(head[2]!))) {
       isIn = /^\W*(?:3[.)]\W*|)Decisions\b/i.test(l)
       // On the heading's own line: "3. Decisions: ..." says nothing to keep.
       continue
@@ -45,16 +51,17 @@ export function decisionsIn(summary: string): { what: string; why: string; repla
     const b = /^(\s*)(?:[-*•]|\d+[.)])\s+(.*)$/.exec(l)
     if (b && (items.length === 0 || b[1]!.length <= step)) {
       step = b[1]!.length
-      items.push(b[2]!)
-    } else if (items.length > 0) items[items.length - 1] += ` ${b ? b[2] : l.trim()}`
+      items.push({ text: b[2]! })
+    } else if (items.length > 0) items[items.length - 1]!.text += ` ${b ? b[2] : l.trim()}`
+    const last = items[items.length - 1]
+    if (r && last) last.replaces ??= Number(r[1])
   }
-  return items.flatMap(raw => {
-    const r = /\(?\breplaces D(\d+)\)?\.?/i.exec(raw)
-    const t = flat((r ? raw.replace(r[0], '') : raw).replace(/\*\*/g, ''))
+  return items.flatMap(({ text, replaces }) => {
+    const t = flat(text.replace(/\*\*/g, ''))
     const w = /\s*\bWhy:\s*/i.exec(t)
     const what = (w ? t.slice(0, w.index) : t).trim()
     if (what.length < 8 || /^none\b/i.test(what)) return []
-    return [{ what, why: w ? t.slice(w.index + w[0].length).trim() : '', replaces: r ? Number(r[1]) : undefined }]
+    return [{ what, why: w ? t.slice(w.index + w[0].length).trim() : '', replaces }]
   })
 }
 
@@ -76,6 +83,10 @@ export type HandoffInput = {
   /** Characters the user's messages may take, newest first. */
   budget?: number
 }
+
+/** The most one message may take. */
+const LONGEST = 16_000
+const CUT = '\n[cut here; the rest is in the conversation file named below]'
 
 export type Handoff = { text: string; attached: number; skipped: number }
 
@@ -100,7 +111,7 @@ export function handoffOf({ contract: c, asks, kept = [], transcript, budget = 5
   if (done.length > 0) out.push(`\nFinished, do not redo:\n${done.slice(-25).map(r => `#${r.id} ${r.title}${r.checkedBy ? ` (check passed: ${r.checkedBy})` : ' (reported, not checked)'}`).join('\n')}`)
   if (gone.length > 0) out.push(`\nTaken back by the user, do not resume:\n${gone.slice(-15).map(r => `#${r.id} ${r.title}${r.replacedBy ? ` (replaced by #${r.replacedBy})` : ''}`).join('\n')}`)
   const dec = activeDecisions(c)
-  if (dec.length > 0) out.push(`\nDecisions in force:\n${dec.map(d => `D${d.id} ${d.what}${d.why ? ` Why: ${d.why}` : ''}`).join('\n')}`)
+  if (dec.length > 0) out.push(`\nDecisions in force (where two disagree, the higher number holds):\n${dec.map(d => `D${d.id} ${d.what}${d.why ? ` Why: ${d.why}` : ''}`).join('\n')}`)
   if (c.failed.length > 0) out.push(`\nTried and failed:\n${c.failed.map(f => `- ${f.tried}${f.why ? `: ${f.why}` : ''}`).join('\n')}`)
 
   const held = kept.map(flat)
@@ -116,7 +127,9 @@ export function handoffOf({ contract: c, asks, kept = [], transcript, budget = 5
   const mine = new Map<number, string>()
   let skipped = 0
   const take = (i: number) => {
-    const text = list[i]!
+    // A long paste gives its beginning; the opening message is cut rather than left out.
+    const most = Math.min(LONGEST, i === 0 && room > 500 ? room - CUT.length : LONGEST)
+    const text = list[i]!.length > most ? list[i]!.slice(0, most) + CUT : list[i]!
     if (text.length > room) return void skipped++
     room -= text.length
     mine.set(i, `<message>\n${text}\n</message>`)

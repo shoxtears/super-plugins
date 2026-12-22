@@ -545,7 +545,10 @@ export const register: Register = (on, options) => {
     }
     void readAutoCompact($)
     const model = await $.session.model().catch(() => undefined)
-    void startJournal($, isContractOn(), async () => ({ surface: e.surface, model }))
+    if (isContractOn()) {
+      const id = await $.session.id().catch(() => undefined)
+      if (id) startJournal($, id, { surface: e.surface, model })
+    }
     const envEffort = await $.env.get('CLAUDE_EFFORT').catch(() => undefined)
     const saved = ((await $.store.get('vibe')) ?? {}) as Vibe
     await update($, vibe, v => ({ model: model ?? v.model ?? saved.model, effort: v.effort ?? envEffort ?? saved.effort }))

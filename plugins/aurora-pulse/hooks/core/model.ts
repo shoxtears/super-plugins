@@ -292,15 +292,15 @@ export function applyUpdate(c: Contract, u: Update, at: number): { contract: Con
   }
 }
 
-/** Decisions a summary names, added to those recorded; one said again in much the same words is left out. */
+/** Decisions a summary names, added to those recorded. Only the same words count as said before: "use X" and "do not use X" are two. */
 export function learnDecisions(c: Contract, found: { what: string; why: string; replaces?: number }[], at: number): Contract {
-  const known = activeDecisions(c).map(d => words(d.what))
-  const isKnown = (w: Set<string>) => known.some(k => k.size > 0 && [...w].filter(x => k.has(x)).length / new Set([...w, ...k]).size >= 0.6)
-  const fresh = found.filter(d => {
-    const w = words(d.what)
-    if (d.replaces === undefined && isKnown(w)) return false
-    known.push(w)
-    return true
+  const key = (t: string) => norm(cut(squash(t), 300)).split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(' ')
+  const active = activeDecisions(c)
+  const known = new Set(active.map(d => key(d.what)))
+  const fresh = found.flatMap(d => {
+    if (known.has(key(d.what))) return []
+    known.add(key(d.what))
+    return [{ ...d, replaces: active.some(a => a.id === d.replaces) ? d.replaces : undefined }]
   })
   return fresh.length > 0 ? applyUpdate(c, { decisions: fresh }, at).contract : c
 }
