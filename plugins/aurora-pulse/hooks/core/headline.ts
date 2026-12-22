@@ -44,8 +44,8 @@ export function headline(x: {
     return { tone: 'ask', title: `Put off: ${quoted(r)}`, detail: r?.note ?? '', actions: ['doNow', 'later', 'drop'], card }
   }
   if (carry && !x.isWorking) {
-    const sizes = carry.before !== undefined && carry.after !== undefined ? `${x.size(carry.before)} to ${x.size(carry.after)}` : 'done'
-    return { tone: 'good', title: `Compacted, ${sizes}`, detail: carry.open > 0 ? `${n(carry.open, 'open request')} carried over` : 'your messages and decisions carried over', actions: carry.open > 0 ? ['handoff', 'continue'] : ['handoff'] }
+    const sizes = carry.before !== undefined && carry.after !== undefined ? ` ${x.size(carry.before)} → ${x.size(carry.after)}` : ''
+    return { tone: 'good', title: `Compacted${sizes}`, detail: carry.open > 0 ? `${n(carry.open, 'open request')} kept` : 'messages and decisions kept', actions: carry.open > 0 ? ['handoff', 'continue'] : ['handoff'] }
   }
   const all = batch(c)
   const wanted = left.filter(r => !r.accepted)

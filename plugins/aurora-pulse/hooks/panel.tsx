@@ -63,11 +63,11 @@ export const registerPanel = (on: On) => {
     if (view.showHandoff) {
       return (
         <Box flexDirection="column" gap={1}>
-          <Box key="head" flexDirection="row" justifyContent="space-between">
-            <Text bold>Attached at the last compaction</Text>
-            <Button key="back" onPress={() => void update($, paneView, v => ({ ...v, showHandoff: false }))}>Show requests</Button>
+          <Box key="head" flexDirection="row" alignItems="center" justifyContent="space-between" columnGap={1}>
+            <Text size="footnote" weight="semibold">Attached at the last compaction</Text>
+            <Button key="back" label="Show requests" onPress={() => void update($, paneView, v => ({ ...v, showHandoff: false }))}><Text size="footnote">Show requests</Text></Button>
           </Box>
-          <Text>{saved === '' ? 'Nothing yet. This fills in the next time the conversation is compacted.' : saved}</Text>
+          <Text size="footnote">{saved === '' ? 'Nothing yet. This fills in the next time the conversation is compacted.' : saved}</Text>
         </Box>
       )
     }
@@ -86,21 +86,21 @@ export const registerPanel = (on: On) => {
       return (
         <Box key={`r-${r.id}`} flexDirection="column">
           <Button key={`open-${r.id}`} plain dimColor={!isLeft && !recent.has(r.id)} onPress={() => void update($, paneView, v => ({ ...v, open: v.open === r.id ? null : r.id }))}>
-            {`${isLeft ? '○' : r.status === 'done' ? '✓' : '–'} ${r.title} `}
-            <Text dimColor>{state}</Text>
+            <Text size="footnote">{`${isLeft ? '○' : r.status === 'done' ? '✓' : '–'} ${r.title}  `}</Text>
+            <Text size="caption" dimColor>{state}</Text>
           </Button>
           {isOpen && (
-            <Box key={`more-${r.id}`} flexDirection="column" paddingLeft={2}>
-              <Text>{`You wrote: "${r.quote}"`}</Text>
-              {(r.amended ?? []).map(a => <Text>{`Then: "${a}"`}</Text>)}
-              {r.note && <Text>{`Note: ${r.note}`}</Text>}
-              {r.checkedBy && <Text>{`Passed after the last edit: ${r.checkedBy}`}</Text>}
-              {r.files && r.files.length > 0 && <Text dimColor>{r.files.join(', ')}</Text>}
+            <Box key={`more-${r.id}`} flexDirection="column" paddingLeft={2} rowGap={0.5}>
+              <Text size="footnote">{`You wrote: "${r.quote}"`}</Text>
+              {(r.amended ?? []).map(a => <Text size="footnote">{`Then: "${a}"`}</Text>)}
+              {r.note && <Text size="footnote">{`Note: ${r.note}`}</Text>}
+              {r.checkedBy && <Text size="footnote">{`Passed after the last edit: ${r.checkedBy}`}</Text>}
+              {r.files && r.files.length > 0 && <Text size="caption" dimColor>{r.files.join(', ')}</Text>}
               <Box key={`act-${r.id}`} flexDirection="row" gap={1}>
-                {isLeft && <Button key={`now-${r.id}`} onPress={() => void carryOn($, r.id)}>Do it now</Button>}
-                {isLeft && <Button key={`fin-${r.id}`} onPress={() => void decide($, { do: 'finish', id: r.id })}>Mark done</Button>}
-                {isLeft && <Button key={`drop-${r.id}`} onPress={() => void decide($, { do: 'drop', id: r.id })}>Drop</Button>}
-                {!isLeft && <Button key={`re-${r.id}`} onPress={() => void decide($, { do: 'reopen', id: r.id })}>Reopen</Button>}
+                {isLeft && <Button key={`now-${r.id}`} label="Do it now" onPress={() => void carryOn($, r.id)}><Text size="footnote">Do it now</Text></Button>}
+                {isLeft && <Button key={`fin-${r.id}`} label="Mark done" onPress={() => void decide($, { do: 'finish', id: r.id })}><Text size="footnote">Mark done</Text></Button>}
+                {isLeft && <Button key={`drop-${r.id}`} label="Drop" onPress={() => void decide($, { do: 'drop', id: r.id })}><Text size="footnote">Drop</Text></Button>}
+                {!isLeft && <Button key={`re-${r.id}`} label="Reopen" onPress={() => void decide($, { do: 'reopen', id: r.id })}><Text size="footnote">Reopen</Text></Button>}
               </Box>
             </Box>
           )}
@@ -111,50 +111,50 @@ export const registerPanel = (on: On) => {
     return (
       <Box flexDirection="column" gap={1}>
         {c.goal && (
-          <Box key="goal" flexDirection="column">
-            <Text dimColor>Goal</Text>
-            <Text>{c.goal}</Text>
+          <Box key="goal" flexDirection="column" rowGap={0.5}>
+            <Text size="caption" dimColor>Goal</Text>
+            <Text size="footnote">{c.goal}</Text>
           </Box>
         )}
-        {c.requests.length === 0 && <Text dimColor>Ask for several things at once and each one is listed here until it is finished.</Text>}
+        {c.requests.length === 0 && <Text size="footnote" dimColor>Ask for several things at once and each one is listed here until it is finished.</Text>}
         {left.length > 0 && (
-          <Box key="left" flexDirection="column">
-            <Text bold>{`Left (${left.length})`}</Text>
+          <Box key="left" flexDirection="column" rowGap={0.5}>
+            <Text size="footnote" weight="semibold">{`Left (${left.length})`}</Text>
             {left.map(row)}
           </Box>
         )}
         {c.missed.length > 0 && (
-          <Box key="missed" flexDirection="column">
-            <Text bold>Not counted as a request</Text>
+          <Box key="missed" flexDirection="column" rowGap={0.5}>
+            <Text size="footnote" weight="semibold">Not counted as a request</Text>
             {c.missed.map((m, i) => (
-              <Box key={`m-${i}`} flexDirection="row" gap={1} justifyContent="space-between">
-                <Text dimColor>{m.text}</Text>
-                <Button key={`track-${i}`} onPress={() => void decide($, { do: 'track', text: m.text })}>Track</Button>
+              <Box key={`m-${i}`} flexDirection="row" alignItems="center" gap={1} justifyContent="space-between">
+                <Text size="footnote" dimColor>{m.text}</Text>
+                <Button key={`track-${i}`} label="Track" onPress={() => void decide($, { do: 'track', text: m.text })}><Text size="footnote">Track</Text></Button>
               </Box>
             ))}
           </Box>
         )}
         {closed.length > 0 && (
-          <Box key="closed" flexDirection="column">
-            <Text bold>{`Closed (${closed.length})`}</Text>
+          <Box key="closed" flexDirection="column" rowGap={0.5}>
+            <Text size="footnote" weight="semibold">{`Closed (${closed.length})`}</Text>
             {closed.map(row)}
           </Box>
         )}
         {decisions.length > 0 && (
-          <Box key="decisions" flexDirection="column">
-            <Text bold>{`Decisions (${decisions.length})`}</Text>
-            {decisions.map(d => <Text>{`${d.what}${d.why ? `. Why: ${d.why}` : ''}`}</Text>)}
+          <Box key="decisions" flexDirection="column" rowGap={0.5}>
+            <Text size="footnote" weight="semibold">{`Decisions (${decisions.length})`}</Text>
+            {decisions.map(d => <Text size="footnote">{`${d.what}${d.why ? `. Why: ${d.why}` : ''}`}</Text>)}
           </Box>
         )}
         {c.failed.length > 0 && (
-          <Box key="failed" flexDirection="column">
-            <Text bold>{`Did not work (${c.failed.length})`}</Text>
-            {c.failed.map(f => <Text>{`${f.tried}: ${f.why}`}</Text>)}
+          <Box key="failed" flexDirection="column" rowGap={0.5}>
+            <Text size="footnote" weight="semibold">{`Did not work (${c.failed.length})`}</Text>
+            {c.failed.map(f => <Text size="footnote">{`${f.tried}: ${f.why}`}</Text>)}
           </Box>
         )}
-        <Box key="foot" flexDirection="row" gap={1} justifyContent="space-between">
-          <Text dimColor>{`${held.length} ${held.length === 1 ? 'message' : 'messages'} saved word for word`}</Text>
-          {saved !== '' && <Button key="handoff" onPress={() => void update($, paneView, v => ({ ...v, showHandoff: true }))}>View handoff</Button>}
+        <Box key="foot" flexDirection="row" alignItems="center" gap={1} justifyContent="space-between">
+          <Text size="caption" dimColor>{`${held.length} ${held.length === 1 ? 'message' : 'messages'} saved word for word`}</Text>
+          {saved !== '' && <Button key="handoff" label="View handoff" onPress={() => void update($, paneView, v => ({ ...v, showHandoff: true }))}><Text size="footnote">View handoff</Text></Button>}
         </Box>
       </Box>
     )
