@@ -282,3 +282,20 @@ test('a compaction brings back what was said before the mod was there, and the j
   expect(events.find(x => x.e === 'compact')).toMatchObject({ trigger: 'manual', asks: 3, attached: 3, skipped: 0, decisions: 1 })
   expect(journal).not.toContain('login')
 })
+
+test('desktop: buttons go under a title that would run into them', async ($, on) => {
+  const long = 'Show a block with the AI tip of the day on the empty screen of Helix'
+  await world($, on, { tokens: 311_000, answer: () => JSON.stringify({ goal: '', requests: [{ quote: quotes[0], title: long }, { quote: quotes[1], title: 'Texts' }], changes: [] }) })
+  await say($, PROMPT)
+  await report($, { updates: [{ id: 1, status: 'deferred', note: 'needs an answer' }, { id: 2, status: 'done' }] })
+  await $.turn.complete({ turnId: 't', reason: 'done', answer: 'ok', isAborted: false, durationMs: 1 } as never)
+  const line = async (bodyColumns: number) => {
+    const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns }, surface: 'desktop' } as never)
+    expect(await ui.find({ type: 'Text', text: new RegExp(long) })).toBeDefined()
+    const box = await ui.find({ key: 'line' })
+    await ui.unmount()
+    return (box!.props as any).flexDirection
+  }
+  expect(await line(82)).toBe('column')
+  expect(await line(200)).toBe('row')
+})
