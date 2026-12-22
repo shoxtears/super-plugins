@@ -925,7 +925,7 @@ export const register: Register = (on, options) => {
           contract: await read($, contract),
           carry: await read($, carry),
           isWorking: e.props.isWorking,
-          compactWhy: adv.level === 'now' && !e.props.isWorking ? `${adv.why}, ${tok(l?.ctxTokens)} to about ${tok(adv.after)}` : undefined,
+          compactWhy: adv.level === 'now' && !e.props.isWorking ? `${adv.why}, ${tok(l?.ctxTokens)} → about ${tok(adv.after)}` : undefined,
           size: tok,
         })
       : undefined

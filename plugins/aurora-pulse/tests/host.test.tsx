@@ -36,6 +36,7 @@ async function world($: any, on: any, w: World = {}) {
     return { text: e.text }
   })
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('tool.call', () => ({ result: {}, text: '' }))
   on('classic.Stop', () => ({}))
   on('session.compact', (_: any, e: any) => {
@@ -223,5 +224,23 @@ test('desktop: a note that does not fit its column is left out whole, and pictur
   await ui.unmount()
   ui = await at(30)
   expect(await ui.find({ type: 'Text', text: /^of / })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('desktop at 277k: working shows the step beside Compact; once all is done it says why now', async ($, on) => {
+  await world($, on, { tokens: 277_000 })
+  await say($, PROMPT)
+  let ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, isWorking: true }, surface: 'desktop' } as never)
+  expect(await ui.find({ type: 'Text', text: /^Thinking$/ })).toBeDefined()
+  expect((await ui.find({ key: 'compact' }))?.text).toBe('Compact after turn')
+  await ui.unmount()
+  await report($, { updates: [1, 2, 3, 4].map(id => ({ id, status: 'done' })) })
+  await stop($)
+  await $.turn.complete({ turnId: 't1', reason: 'completed', answer: 'All set.', isAborted: false, durationMs: 1000 } as never)
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  expect(await ui.find({ type: 'Text', text: /^Good time to compact$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /277k → about/ })).toBeDefined()
+  expect(await ui.find({ key: 'do-review' })).toBeDefined()
+  expect((await ui.find({ key: 'compact' }))?.text).toBe('Compact')
   await ui.unmount()
 })
